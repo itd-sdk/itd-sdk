@@ -17,3 +17,4 @@ site/
 /*.txt
 /_*.py
 /session*
+misc/

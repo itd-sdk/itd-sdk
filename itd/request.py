@@ -1,0 +1,77 @@
+from dataclasses import dataclass, field
+from json import JSONDecodeError
+from typing import Any, Literal
+from uuid import uuid4
+
+from requests import Session
+
+from itd.logger import get_logger
+
+l = get_logger('request')
+Method = Literal['get', 'post', 'put', 'patch', 'delete', 'sse', 'websocket']
+
+
+@dataclass
+class Request:
+    method: Method
+    path: str
+    params: dict[str, Any] = field(default_factory=dict)
+    # files: list[bytes] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class Response:
+    request: Request
+    status_code: int
+    text: str | None = None
+    json: dict | None = None
+    cookies: dict[str, str | None] | None = None
+
+
+def init_api_session() -> Session:
+    session = Session()
+    session.headers.update(
+        {
+            'Accept-Language': 'ru-RU,ru;q=1',
+            'idempotency-key': str(uuid4()),
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0'
+        }
+    )
+    return session
+
+
+def send_request(session: Session, request: Request) -> Response:
+    params = ' '.join([f'{k}={v}' for k, v in request.params.items()])
+    if params:
+        l.info('> %s [cyan]%s[/] - %s', request.method, request.path, params)
+    else:
+        l.info('> %s [cyan]%s[/] - [dim italic]empty[/]', request.method, request.path)
+
+    if request.method == 'get':
+        res = session.get(f'https://xn--d1ah4a.com/api/{request.path}', params=request.params, headers=request.headers)
+    else:
+        res = session.request(request.method, f'https://xn--d1ah4a.com/api/{request.path}', json=request.params, headers=request.headers)
+
+    try:
+        json = res.json()
+    except JSONDecodeError:
+        json = None
+
+    if res.status_code >= 500:
+        level = 40
+        color = 'dim red blink'
+    elif res.status_code >= 400:
+        level = 40
+        color = 'red'
+    elif res.status_code >= 300:
+        level = 30
+        color = 'yellow'
+    else:
+        level = 20
+        color = 'blue'
+
+    l.log(level, f'< [{color}]%s[/] {"%s" if json else "[green]%s[/]"}', res.status_code, json or f'\n"""\n{res.text}\n"""')
+
+    return Response(request, res.status_code, res.text, json, res.cookies.get_dict())

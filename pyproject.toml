@@ -14,29 +14,23 @@ version_provider = "uv"
 
 [project]
 name = "itd-sdk"
-version = "2.12.0"
-description = "ITD client for python"
+version = "3.0.0.dev1"
+description = "ИТД client for python"
 readme = "README.md"
-authors = [
-  { name = "fi-res", email = "nta16022013@gmail.com" }
-]
+authors = [{ name = "firezdev", email = "nta16022013@gmail.com" }]
 classifiers = [
     'Development Status :: 5 - Production/Stable',
     'Natural Language :: Russian',
     'Programming Language :: Python',
     'Programming Language :: Python :: 3',
-    'Framework :: Pydantic :: 2'
 ]
 keywords = ['itd', 'itdsocial']
 license = "MIT"
 dependencies = [
-  "requests>=2.32.5,<2.35.0",
-  "pydantic>=2.12.5,<2.15.0",
-  "sseclient-py~=1.9.0",
-  "telegramify-markdown>=0.5.4",
-  "lxml>=6.1.1",
-  "platformdirs>=4.10.0",
-  # "websockets>=16.1.1",
+    "requests>=2.32.5,<2.35.0",
+    "sseclient-py~=1.9.0",
+    "platformdirs>=4.10.0",
+    # "websockets>=16.1.1",
 ]
 requires-python = ">=3.10"
 
@@ -45,31 +39,18 @@ Homepage = 'https://itdsdk.qzz.io'
 Documentation = 'https://itdsdk.qzz.io/docs'
 
 [project.optional-dependencies]
-filetype = [
-    "filetype>=1.2.0",
-]
-logs = [
-    "rich>=15.0.0",
-]
-date = [
-    "dateparser>=1.2.2",
-]
-qrcode = [
-    "qrcode>=8.2",
-]
-captcha = [
-    "camoufox[geoip]>=0.4.11",
-    "playwright>=1.62.0"
-]
+rich = ["rich>=15.0.0"]
+qrcode = ["qrcode>=8.2"]
+captcha = ["camoufox[geoip]>=0.4.11", "playwright>=1.62.0"]
 
 [dependency-groups]
 dev = [
-    "pytest>=8.4.2",
+    "pytest>=9.1.1",
     "python-dotenv>=1.2.1",
     "griffe-typingdoc>=0.3.0",
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.7.6",
-    "mkdocstrings[python]>=0.30.1"
+    "mkdocstrings[python]>=0.30.1",
 ]
 
 [project.scripts]
