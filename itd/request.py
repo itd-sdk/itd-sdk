@@ -6,6 +6,7 @@ from uuid import uuid4
 from requests import Session
 
 from itd.logger import get_logger
+from itd.utils import mask_text
 
 l = get_logger('request')
 Method = Literal['get', 'post', 'put', 'patch', 'delete', 'sse', 'websocket']
@@ -34,7 +35,6 @@ def init_api_session() -> Session:
     session.headers.update(
         {
             'Accept-Language': 'ru-RU,ru;q=1',
-            'idempotency-key': str(uuid4()),
             'Accept': 'application/json',
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0'
         }
@@ -49,6 +49,7 @@ def send_request(session: Session, request: Request) -> Response:
     else:
         l.info('> %s [cyan]%s[/] - [dim italic]empty[/]', request.method, request.path)
 
+    request.headers['idempotency-key'] = str(uuid4())
     if request.method == 'get':
         res = session.get(f'https://xn--d1ah4a.com/api/{request.path}', params=request.params, headers=request.headers)
     else:
@@ -75,3 +76,17 @@ def send_request(session: Session, request: Request) -> Response:
     l.log(level, f'< [{color}]%s[/] {"%s" if json else "[green]%s[/]"}', res.status_code, json or f'\n"""\n{res.text}\n"""')
 
     return Response(request, res.status_code, res.text, json, res.cookies.get_dict())
+
+
+def check_access_token(access: str) -> bool:
+    l.info('check access token %s', mask_text(access))
+    res = init_api_session().get('https://xn--d1ah4a.com/api/users/me', headers={'Authorization': f'Bearer {access}'})
+    l.info(f'check access token result [{"green" if res.status_code == 200 else "red"}]{res.status_code}[/]')
+    return res.status_code == 200
+
+
+def check_refresh_token(refresh: str) -> str | None:
+    l.info('check refresh token %s', mask_text(refresh))
+    res = init_api_session().get('https://xn--d1ah4a.com/api/v1/auth/refresh', cookies={'refresh_token': refresh})
+    l.info(f'check refresh token result [{"green" if res.status_code == 200 else "red"}]{res.status_code}[/]')
+    return res.cookies.get('refresh_token')
