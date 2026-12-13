@@ -1,6 +1,6 @@
 from itd.auth import AuthHandler
 from itd.exceptions import AccessTokenInvalidError, RefreshTokenInvalidError
-from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session, send_request
+from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
 
 
 class Client:
@@ -15,7 +15,7 @@ class Client:
         self.api_session.headers['Authorization'] = f'Bearer {self.auth_handler.access}'
 
     def send_request(self, request: Request) -> Response:
-        res = send_request(self.api_session, request)
+        res = request.send(self.api_session)
         self.auth_handler.update_from_response(res)
         self._sync_with_auth_handler()
         return res

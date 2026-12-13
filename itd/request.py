@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from requests import Session
 
+from itd.exceptions import ITDException, check_for_errors
 from itd.logger import get_logger
 from itd.utils import mask_text
 
@@ -20,6 +21,9 @@ class Request:
     # files: list[bytes] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
 
+    def send(self, session: Session) -> 'Response':
+        return send_request(session, self)
+
 
 @dataclass
 class Response:
@@ -28,6 +32,10 @@ class Response:
     text: str | None = None
     json: dict | None = None
     cookies: dict[str, str | None] | None = None
+
+    def check_for_errors(self, exceptions: tuple[ITDException]) -> 'Response':
+        check_for_errors(self, exceptions)
+        return self
 
 
 def init_api_session() -> Session:
@@ -70,7 +78,7 @@ def send_request(session: Session, request: Request) -> Response:
         level = 30
         color = 'yellow'
     else:
-        level = 20
+        level = 10
         color = 'blue'
 
     l.log(level, f'< [{color}]%s[/] {"%s" if json else "[green]%s[/]"}', res.status_code, json or f'\n"""\n{res.text}\n"""')
