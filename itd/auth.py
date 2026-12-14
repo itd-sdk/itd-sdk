@@ -28,7 +28,11 @@ class AuthData(DantistModel):
 
     @classmethod
     def load(cls, path: Path):
-        return cls.from_json(path.read_text())
+        try:
+            return cls.from_json(path.read_text())
+        except ValueError:
+            l.warning('corrupted file: %s', path.name)
+            return cls()
 
 
 class AuthHandler:
@@ -58,25 +62,26 @@ class AuthHandler:
             self.sync()
 
     def sync(self):
-        file = AuthData.load(self.file)
+        with self._lock:
+            file = AuthData.load(self.file)
 
-        write = self.data.updated_at and (file.updated_at is None or (self.data.updated_at > file.updated_at))
-        create = self.data.updated_at is None and file.updated_at is None
-        l.debug(
-            f'sync with file - ours %s \\ theirs %s - [i]{"[green]write" if write else "[cyan]create" if create else "[yellow]read"}[/]',
-            self.data.updated_at.strftime('%m.%d %H:%M:%S') if self.data.updated_at else None,
-            file.updated_at.strftime('%m.%d %H:%M:%S') if file.updated_at else None
-        )
+            write = self.data.updated_at and (file.updated_at is None or (self.data.updated_at > file.updated_at))
+            create = self.data.updated_at is None and file.updated_at is None
+            l.debug(
+                f'sync with file - ours %s \\ theirs %s - [i]{"[green]write" if write else "[cyan]create" if create else "[yellow]read"}[/]',
+                self.data.updated_at.strftime('%m.%d %H:%M:%S') if self.data.updated_at else None,
+                file.updated_at.strftime('%m.%d %H:%M:%S') if file.updated_at else None
+            )
 
-        if write:
-            l.debug('[green]write[/] to file access=%s refresh=%s', nullable(mask_text, self.data.access), nullable(mask_text, self.data.refresh))
-            self.data.save(self.file)
-        elif create:
-            self.data.updated_at = datetime.now()
-            self.data.save(self.file)
-        else:
-            l.debug('[yellow]read[/] from file access=%s refresh=%s', nullable(mask_text, file.access), nullable(mask_text, file.refresh))
-            self.data = file
+            if write:
+                l.debug('[green]write[/] to file access=%s refresh=%s', nullable(mask_text, self.data.access), nullable(mask_text, self.data.refresh))
+                self.data.save(self.file)
+            elif create:
+                self.data.updated_at = datetime.now()
+                self.data.save(self.file)
+            else:
+                l.debug('[yellow]read[/] from file access=%s refresh=%s', nullable(mask_text, file.access), nullable(mask_text, file.refresh))
+                self.data = file
 
     def sync_if_changed(self):
         mtime = self.file.stat().st_mtime_ns
