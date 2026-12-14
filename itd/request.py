@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from json import JSONDecodeError
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from requests import Session
@@ -93,8 +93,10 @@ def check_access_token(access: str) -> bool:
     return res.status_code == 200
 
 
-def check_refresh_token(refresh: str) -> str | None:
+def check_refresh_token(refresh: str) -> tuple[str, str] | None:
     l.info('check refresh token %s', mask_text(refresh))
     res = init_api_session().get('https://xn--d1ah4a.com/api/v1/auth/refresh', cookies={'refresh_token': refresh})
     l.info(f'check refresh token result [{"green" if res.status_code == 200 else "red"}]{res.status_code}[/]')
-    return res.cookies.get('refresh_token')
+    if res.cookies.get('refresh_token') is None:
+        return None
+    return cast(str, res.json()['accessToken']), cast(str, res.cookies['refresh_token'])

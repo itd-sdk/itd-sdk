@@ -31,8 +31,9 @@ class Client:
                 if not check_access_token(access):
                     raise AccessTokenInvalidError()
             if refresh:
-                if not (refresh := check_refresh_token(refresh)):
+                if not (tokens := check_refresh_token(refresh)):
                     raise RefreshTokenInvalidError()
+                access, refresh = tokens
 
         self.auth_handler.authorize(access=access, refresh=refresh)
         self._sync_tokens()
