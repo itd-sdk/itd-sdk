@@ -8,7 +8,7 @@ class ITDException(Exception):
     ecode: str | None = None  # ['error']['code']
     emessage: str | None = None  # ['error']['message']
     scode: int | None = None  # response status code
-    check_callback: Callable[[Response], bool] | None = None
+    check_callback: Callable[['Response'], bool] | None = None
     text: str
 
     def __str__(self) -> str:

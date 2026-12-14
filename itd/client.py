@@ -12,7 +12,10 @@ class Client:
 
     def _sync_tokens(self):
         self.api_session.cookies.set('refresh_token', self.auth_handler.data.refresh)
-        self.api_session.headers['Authorization'] = f'Bearer {self.auth_handler.data.access}'
+        if self.auth_handler.data.access:
+            self.api_session.headers['Authorization'] = f'Bearer {self.auth_handler.data.access}'
+        else:
+            self.api_session.headers.pop('Authorization', None)
 
     def send_request(self, request: Request) -> Response:
         self.auth_handler.sync_if_changed()
