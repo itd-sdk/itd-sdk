@@ -7,17 +7,19 @@ class Client:
     def __init__(self, name: str):
         self.name = name
         self.auth_handler = AuthHandler(self)
-        self.auth_handler.sync_with_file()
+        self.auth_handler.sync()
         self.api_session = init_api_session()
 
-    def _sync_with_auth_handler(self):
-        self.api_session.cookies.set('refresh_token', self.auth_handler.refresh)
-        self.api_session.headers['Authorization'] = f'Bearer {self.auth_handler.access}'
+    def _sync_tokens(self):
+        self.api_session.cookies.set('refresh_token', self.auth_handler.data.refresh)
+        self.api_session.headers['Authorization'] = f'Bearer {self.auth_handler.data.access}'
 
     def send_request(self, request: Request) -> Response:
+        self.auth_handler.sync_if_changed()
+        self._sync_tokens()
         res = request.send(self.api_session)
-        self.auth_handler.update_from_response(res)
-        self._sync_with_auth_handler()
+        self.auth_handler.update(res)
+        self._sync_tokens()
         return res
 
     def authorize(self, *, access: str | None = None, refresh: str | None = None, check: bool = False):
@@ -30,8 +32,16 @@ class Client:
                     raise RefreshTokenInvalidError()
 
         self.auth_handler.authorize(access=access, refresh=refresh)
-        self._sync_with_auth_handler()
+        self._sync_tokens()
 
     def update_access_token(self):
-        res = self.send_request(Request('post', 'v1/auth/refresh'))
-        return res.json.get('accessToken') if res.json else None
+        prev = self.auth_handler.data.access
+        with self.auth_handler._lock:
+            # get from file (maybe someone else updated for us)
+            self.auth_handler.sync()
+            if self.auth_handler.data.access != prev:
+                return self.auth_handler.data.access
+
+            # update ourself
+            res = self.send_request(Request('post', 'v1/auth/refresh'))
+            return res.json.get('accessToken') if res.json else None

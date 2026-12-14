@@ -1,9 +1,11 @@
 from datetime import datetime
-from json import dumps, loads
+from json import dumps
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from filelock import FileLock
 from platformdirs import user_data_path
+from pydantist import DantistModel
 
 from itd.logger import get_logger
 from itd.request import Response
@@ -16,68 +18,88 @@ l = get_logger('auth')
 USER_DATA_PATH = user_data_path('itd_sdk', ensure_exists=True)
 
 
-class AuthHandler:
-    client: 'Client'
-    updated_at: datetime | None = None
-
+class AuthData(DantistModel):
     access: str | None = None
     refresh: str | None = None
+    updated_at: datetime | None = None
+
+    def save(self, path: Path):
+        path.write_text(dumps(self.to_dict() | {'updated_at': self.updated_at.isoformat() if self.updated_at else None}))
+
+    @classmethod
+    def load(cls, path: Path):
+        return cls.from_json(path.read_text())
+
+
+class AuthHandler:
+    client: 'Client'
+    data: AuthData
 
     def __init__(self, client: 'Client'):
         self.client = client
+        self.data = AuthData()
+        self._mtime: int | None = None
+        self._lock = FileLock(self.file.with_suffix('.lock'), timeout=60)
 
-    def update_from_response(self, response: Response):
+    def update(self, response: Response):
+        changed = False
         if response.cookies and response.cookies.get('refresh_token'):
-            self.refresh = response.cookies['refresh_token']
-            l.debug('new refresh: %s (update from response)', nullable(mask_text, self.refresh))
+            changed = True
+            self.data.refresh = response.cookies['refresh_token']
+            l.debug('new refresh: %s (update from response)', nullable(mask_text, self.data.refresh))
 
         if response.json and response.json.get('accessToken'):
-            self.access = response.json['accessToken']
-            l.debug('new access: %s (update from response)', nullable(mask_text, self.access))
+            changed = True
+            self.data.access = response.json['accessToken']
+            l.debug('new access: %s (update from response)', nullable(mask_text, self.data.access))
 
-        self.updated_at = datetime.now()
-        self.sync_with_file()
+        if changed:
+            self.data.updated_at = datetime.now()
+            self.sync()
 
-    def sync_with_file(self):
-        file = loads(self.file.read_text())
-        if file.get('updated_at'):
-            file['updated_at'] = datetime.fromisoformat(file['updated_at'])
+    def sync(self):
+        file = AuthData.load(self.file)
 
-        write = self.updated_at and (file.get('updated_at') is None or self.updated_at > file['updated_at'])
-        create = self.updated_at is None and file.get('updated_at') is None
+        write = self.data.updated_at and (file.updated_at is None or (self.data.updated_at > file.updated_at))
+        create = self.data.updated_at is None and file.updated_at is None
         l.debug(
             f'sync with file - ours %s \\ theirs %s - [i]{"[green]write" if write else "[cyan]create" if create else "[yellow]read"}[/]',
-            self.updated_at.strftime('%m.%d %H:%M:%S') if self.updated_at else None,
-            file['updated_at'].strftime('%m.%d %H:%M:%S') if file.get('updated_at') else None
+            self.data.updated_at.strftime('%m.%d %H:%M:%S') if self.data.updated_at else None,
+            file.updated_at.strftime('%m.%d %H:%M:%S') if file.updated_at else None
         )
 
         if write:
-            l.debug('[green]write[/] to file access=%s refresh=%s', nullable(mask_text, self.access), nullable(mask_text, self.refresh))
-            self.file.write_text(dumps({'access': self.access, 'refresh': self.refresh, 'updated_at': self.updated_at.isoformat()}))
+            l.debug('[green]write[/] to file access=%s refresh=%s', nullable(mask_text, self.data.access), nullable(mask_text, self.data.refresh))
+            self.data.save(self.file)
         elif create:
-            self.updated_at = datetime.now()
-            self.file.write_text(dumps({'access': None, 'refresh': None, 'updated_at': self.updated_at.isoformat()}))
+            self.data.updated_at = datetime.now()
+            self.data.save(self.file)
         else:
-            l.debug('[yellow]read[/] from file access=%s refresh=%s', nullable(mask_text, file.get('access')), nullable(mask_text, file.get('refresh')))
-            self.access = file['access']  # todo: pydantistize
-            self.refresh = file['refresh']
-            self.updated_at = file['updated_at']
+            l.debug('[yellow]read[/] from file access=%s refresh=%s', nullable(mask_text, file.access), nullable(mask_text, file.refresh))
+            self.data = file
+
+    def sync_if_changed(self):
+        mtime = self.file.stat().st_mtime_ns
+        if mtime != self._mtime:
+            self._mtime = mtime
+            self.sync()
 
     @property
     def file(self) -> Path:
         file = USER_DATA_PATH / 'v3' / 'clients' / f'{self.client.name}.json'
         if not file.exists():
-            (USER_DATA_PATH / 'v3').mkdir(exist_ok=True)
-            (USER_DATA_PATH / 'v3' / 'clients').mkdir(exist_ok=True)
+            file.parent.mkdir(exist_ok=True, parents=True)
             file.write_text('{}')
         return file
 
     def authorize(self, *, access: str | None = None, refresh: str | None = None):
         if access:
-            self.access = access
-            l.debug('new access: %s (explicit)', mask_text(self.access))
+            self.data.access = access
+            l.debug('new access: %s (explicit)', mask_text(self.data.access))
         if refresh:
-            self.refresh = refresh
-            l.debug('new refresh: %s (explicit)', mask_text(self.refresh))
+            self.data.refresh = refresh
+            l.debug('new refresh: %s (explicit)', mask_text(self.data.refresh))
         if access or refresh:
-            self.updated_at = datetime.now()
+            self.data.updated_at = datetime.now()
+            with self._lock:
+                self.sync()

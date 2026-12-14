@@ -31,12 +31,14 @@ dependencies = [
     "sseclient-py~=1.9.0",
     "platformdirs>=4.10.0",
     # "websockets>=16.1.1",
+    "pydantist>=0.5.0",
+    "filelock>=4.5.3",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [project.urls]
-Homepage = 'https://itdsdk.qzz.io'
-Documentation = 'https://itdsdk.qzz.io/docs'
+Homepage = 'https://sdk.firezka.lol'
+Documentation = 'https://sdk.firezka.lol'
 
 [project.optional-dependencies]
 rich = ["rich>=15.0.0"]
