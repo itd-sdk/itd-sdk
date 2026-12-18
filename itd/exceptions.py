@@ -24,17 +24,23 @@ class NotFoundError(ITDException):
 class AuthError(ITDException): ...
 
 
-class AccessExpiredError(AuthError):
+class AccessError(AuthError): ...
+
+
+class RefreshError(AuthError): ...
+
+
+class AccessExpiredError(AccessError):
     text = 'access token expired'
     jerror = 'token expired'
 
 
-class AccessInvalidError(AuthError, ValueError):
+class AccessInvalidError(AccessError, ValueError):
     text = 'invalid access token'
     jerror = 'Invalid token'
 
 
-class RefreshInvalidError(AuthError, ValueError):
+class RefreshInvalidError(RefreshError, ValueError):
     text = 'invalid refresh token'
 
 

@@ -1,6 +1,9 @@
 from itd.auth import AuthHandler
-from itd.exceptions import AccessInvalidError, RefreshInvalidError
+from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError
+from itd.logger import get_logger
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
+
+l = get_logger('client')
 
 
 class Client:
@@ -17,12 +20,27 @@ class Client:
         else:
             self.api_session.headers.pop('Authorization', None)
 
-    def send_request(self, request: Request) -> Response:
+    def send_request(self, request: Request, exceptions: tuple[type[ITDException]] | None = None) -> Response:
+        def req():
+            res = request.send(self.api_session)
+            self.auth_handler.update(res)
+            self._sync_tokens()
+            return res
+
         self.auth_handler.sync_if_changed()
         self._sync_tokens()
-        res = request.send(self.api_session)
-        self.auth_handler.update(res)
-        self._sync_tokens()
+        res = req()
+
+        try:
+            res.check_for_errors(exceptions)
+
+        except AccessError:
+            if self.auth_handler.can_autoupdate_access:
+                l.debug('autoupdate access %s -> %s', self.auth_handler.data.access, self.update_access_token())
+                return req()
+            l.error('unable to autoupdate access')
+            raise
+
         return res
 
     def authorize(self, *, access: str | None = None, refresh: str | None = None, check: bool = False):
@@ -44,6 +62,7 @@ class Client:
             # get from file (maybe someone else updated for us)
             self.auth_handler.sync()
             if self.auth_handler.data.access != prev:
+                self._sync_tokens()  # manual update sync tokens, while just fetch from file does not
                 return self.auth_handler.data.access
 
             # update ourselfs

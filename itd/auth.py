@@ -111,3 +111,7 @@ class AuthHandler:
             self.data.updated_at = datetime.now()
             with self._lock:
                 self.sync()
+
+    @property
+    def can_autoupdate_access(self) -> bool:
+        return self.data.refresh is not None
