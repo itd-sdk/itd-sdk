@@ -1,5 +1,5 @@
 from itd.auth import AuthHandler
-from itd.exceptions import AccessTokenInvalidError, RefreshTokenInvalidError
+from itd.exceptions import AccessInvalidError, RefreshInvalidError
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
 
 
@@ -29,10 +29,10 @@ class Client:
         if check:
             if access:
                 if not check_access_token(access):
-                    raise AccessTokenInvalidError()
+                    raise AccessInvalidError()
             if refresh:
                 if not (tokens := check_refresh_token(refresh)):
-                    raise RefreshTokenInvalidError()
+                    raise RefreshInvalidError()
                 access, refresh = tokens
 
         self.auth_handler.authorize(access=access, refresh=refresh)
@@ -46,6 +46,6 @@ class Client:
             if self.auth_handler.data.access != prev:
                 return self.auth_handler.data.access
 
-            # update ourself
+            # update ourselfs
             res = self.send_request(Request('post', 'v1/auth/refresh'))
             return res.json.get('accessToken') if res.json else None

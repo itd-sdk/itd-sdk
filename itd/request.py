@@ -33,7 +33,7 @@ class Response:
     json: dict | None = None
     cookies: dict[str, str | None] | None = None
 
-    def check_for_errors(self, exceptions: tuple[ITDException]) -> 'Response':
+    def check_for_errors(self, exceptions: tuple[ITDException] | None = None) -> 'Response':
         check_for_errors(self, exceptions)
         return self
 
@@ -83,7 +83,7 @@ def send_request(session: Session, request: Request) -> Response:
 
     l.log(level, f'< [{color}]%s[/] {"%s" if json else "[green]%s[/]"}', res.status_code, json or f'\n"""\n{res.text}\n"""')
 
-    return Response(request, res.status_code, res.text, json, res.cookies.get_dict())
+    return Response(request, res.status_code, res.text, json, res.cookies.get_dict())  # todo/verify: do not store text if json parsed scsfully
 
 
 def check_access_token(access: str) -> bool:

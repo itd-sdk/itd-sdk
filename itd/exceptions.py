@@ -5,38 +5,61 @@ if TYPE_CHECKING:
 
 
 class ITDException(Exception):
-    ecode: str | None = None  # ['error']['code']
-    emessage: str | None = None  # ['error']['message']
+    jecode: str | None = None  # ['error']['code'] # json_error_status_code
+    jemessage: str | None = None  # ['error']['message'] # json_error_message
+    jerror: str | None = None  # ['error'] (str) # json_message
     scode: int | None = None  # response status code
-    check_callback: Callable[['Response'], bool] | None = None
+    check: Callable[['Response'], bool] | None = None
     text: str
 
     def __str__(self) -> str:
         return self.text
 
 
-class AccessTokenInvalidError(ITDException, ValueError):
+class NotFoundError(ITDException):
+    text = 'not found'
+    scode = 404
+
+
+class AuthError(ITDException): ...
+
+
+class AccessExpiredError(AuthError):
+    text = 'access token expired'
+    jerror = 'token expired'
+
+
+class AccessInvalidError(AuthError, ValueError):
     text = 'invalid access token'
+    jerror = 'Invalid token'
 
 
-class RefreshTokenInvalidError(ITDException, ValueError):
+class RefreshInvalidError(AuthError, ValueError):
     text = 'invalid refresh token'
 
 
-class NotFoundError(ITDException):
-    scode = 404
-    text = 'not found'
+class UnauthorizedError(AuthError):
+    text = 'auth data required to perform this request'
+    jecode = 'unauthorized'
 
 
-def check_for_errors(response: 'Response', exceptions: tuple[ITDException]):
-    for exc in exceptions:
+def check_for_errors(response: 'Response', exceptions: tuple[ITDException] | None = None):
+    for exc in (exceptions or ()) + BASE_AUTH_ERRORS:
         if exc.scode == response.status_code:
             raise exc
 
         if isinstance(response.json, dict):
             if isinstance(response.json.get('error'), dict):
-                if exc.ecode == response.json['error'].get('code') or exc.emessage == response.json['error'].get('message'):
+                if (exc.jecode and exc.jecode.upper() == response.json['error'].get('code')) or (
+                    exc.jemessage and exc.jemessage == response.json['error'].get('message')
+                ):
                     raise exc
 
-            if exc.check_callback and exc.check_callback(response):
+            if exc.jerror and exc.jerror == response.json.get('error'):
                 raise exc
+
+            if exc.check and exc.check(response):
+                raise exc
+
+
+BASE_AUTH_ERRORS = (AccessExpiredError, AccessInvalidError, RefreshInvalidError, UnauthorizedError)

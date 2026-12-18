@@ -63,29 +63,32 @@ class AuthHandler:
 
     def sync(self):
         with self._lock:
-            file = AuthData.load(self.file)
+            file: AuthData = AuthData.load(self.file)
 
-            write = self.data.updated_at and (file.updated_at is None or (self.data.updated_at > file.updated_at))
-            create = self.data.updated_at is None and file.updated_at is None
             l.debug(
-                f'sync with file - ours %s \\ theirs %s - [i]{"[green]write" if write else "[cyan]create" if create else "[yellow]read"}[/]',
+                'sync with file - ours %s \\ theirs %s',
                 self.data.updated_at.strftime('%m.%d %H:%M:%S') if self.data.updated_at else None,
                 file.updated_at.strftime('%m.%d %H:%M:%S') if file.updated_at else None
             )
 
-            if write:
+            if self.data.updated_at and (file.updated_at is None or (self.data.updated_at > file.updated_at)):
                 l.debug('[green]write[/] to file access=%s refresh=%s', nullable(mask_text, self.data.access), nullable(mask_text, self.data.refresh))
                 self.data.save(self.file)
-            elif create:
+            elif self.data.updated_at is None and file.updated_at is None:
+                l.debug('[cyan]create[/] file')
                 self.data.updated_at = datetime.now()
                 self.data.save(self.file)
+            elif self.data.updated_at == file.updated_at:
+                l.debug('[dim]skip[/] syncing')
             else:
                 l.debug('[yellow]read[/] from file access=%s refresh=%s', nullable(mask_text, file.access), nullable(mask_text, file.refresh))
                 self.data = file
+            self._mtime = self.file.stat().st_mtime_ns
 
     def sync_if_changed(self):
         mtime = self.file.stat().st_mtime_ns
         if mtime != self._mtime:
+            l.debug('file changed')
             self._mtime = mtime
             self.sync()
 
