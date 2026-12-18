@@ -43,7 +43,7 @@ class UnauthorizedError(AuthError):
     jecode = 'unauthorized'
 
 
-def check_for_errors(response: 'Response', exceptions: tuple[ITDException] | None = None):
+def check_for_errors(response: 'Response', exceptions: tuple[type[ITDException]] | None = None):
     for exc in (exceptions or ()) + BASE_AUTH_ERRORS:
         if exc.scode == response.status_code:
             raise exc

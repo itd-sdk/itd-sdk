@@ -33,7 +33,7 @@ class Response:
     json: dict | None = None
     cookies: dict[str, str | None] | None = None
 
-    def check_for_errors(self, exceptions: tuple[ITDException] | None = None) -> 'Response':
+    def check_for_errors(self, exceptions: tuple[type[ITDException]] | None = None) -> 'Response':
         check_for_errors(self, exceptions)
         return self
 
