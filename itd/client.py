@@ -1,13 +1,19 @@
+from typing import TYPE_CHECKING
+
 from itd.auth import AuthHandler
 from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError
 from itd.logger import get_logger
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
 
+if TYPE_CHECKING:
+    from itd.app import App
+
 l = get_logger('client')
 
 
 class Client:
-    def __init__(self, name: str):
+    def __init__(self, name: str, app: App | None = None):
+        self.app = app
         self.name = name
         self.auth_handler = AuthHandler(self)
         self.auth_handler.sync()
@@ -68,3 +74,7 @@ class Client:
             # update ourselfs
             res = self.send_request(Request('post', 'v1/auth/refresh'))
             return res.json.get('accessToken') if res.json else None
+
+    def make_current(self):
+        assert self.app
+        self.app.set_current_client(self)
