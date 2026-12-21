@@ -25,8 +25,8 @@ class Client:
         else:
             self.api_session.headers.pop('Authorization', None)
 
-    def send_request(self, request: Request, exceptions: tuple[type[ITDException]] | None = None) -> Response:
-        def req():
+    def send_request(self, request: Request, exceptions: tuple[type[ITDException]] | None = None, *, autoupdate: bool = True) -> Response:
+        def req() -> Response:
             res = request.send(self.api_session)
             self.auth_handler.update(res)
             self._sync_tokens()
@@ -40,9 +40,9 @@ class Client:
             res.check_for_errors(exceptions)
 
         except AccessError:
-            if self.auth_handler.can_autoupdate_access:
+            if autoupdate and self.auth_handler.can_autoupdate_access:
                 l.debug('autoupdate access %s -> %s', self.auth_handler.data.access, self.update_access_token())
-                return req()
+                return req().check_for_errors(exceptions)
             l.error('unable to autoupdate access')
             raise
 
@@ -71,7 +71,7 @@ class Client:
                 return self.auth_handler.data.access
 
             # update ourselfs
-            res = self.send_request(Request('post', 'v1/auth/refresh'))
+            res = self.send_request(Request('post', 'v1/auth/refresh'), autoupdate=False)
             return res.json.get('accessToken') if res.json else None
 
     def make_current(self):
