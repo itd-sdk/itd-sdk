@@ -22,13 +22,13 @@ from itd.limiter import Limiters, set_shared_limiters
 class FakeServer(BaseAdapter):
     """ИТД rate limits as seen in ratelimit_probe logs, but with short windows
 
-    sliding window counter aligned to the wall clock, counter per scope and with/without token,
+    sliding window counter aligned to the wall clock, counter per rule (regex) and with/without token,
     429 is not counted, retryAfter = till the end of the window, unauthorized requests get a common huge limit
     """
 
     def __init__(self, limits: dict[str, int], window: float = 2):
         super().__init__()
-        self.limits = limits  # scope regex -> limit, eg {'^/api/users/[^/]+': 5}
+        self.limits = limits  # rule regex -> limit: every path matching the regex shares one counter
         self.window = window
         self.counters: dict[tuple[str, bool, float], int] = {}  # (scope, auth, window start) -> requests
         self.calls: list[tuple[str, int]] = []  # (path, status)
@@ -90,9 +90,19 @@ def fresh_app():
     set_shared_limiters(Limiters())
 
 
+# like the real server: one default rule for many endpoints, two different rules with the same limit
+RULES = {
+    r'^/api/hashtags/trending$': 5,
+    r'^/api/posts$': 8,  # feed
+    r'^/api/users(/|$)': 4,
+    r'^/api/notifications/(count|settings)$': 4,  # same limit as users, but another counter
+    r'^/api/(posts/user/[^/]+(/liked)?|posts/[0-9a-f-]{36}|notifications|profile)$': 6,  # default rule
+}
+
+
 @pytest.fixture
 def server():
-    return FakeServer({'^/api/hashtags/trending': 5, '^/api/users/[^/]+': 4}, window=2)
+    return FakeServer(RULES, window=2)
 
 
 @pytest.fixture
