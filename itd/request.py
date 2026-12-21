@@ -21,6 +21,7 @@ class Request:
     params: dict[str, Any] = field(default_factory=dict)
     # files: list[bytes] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
+    template: str | None = None  # path with placeholders (users/{username}) - rate limiter groups requests by it
 
     def send(self, session: Session) -> 'Response':
         return send_request(session, self)
