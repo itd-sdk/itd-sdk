@@ -15,6 +15,10 @@ class ITDException(Exception):
     def __str__(self) -> str:
         return self.text
 
+    @classmethod
+    def from_response(cls, response: 'Response') -> 'ITDException':
+        return cls()
+
 
 class NotFoundError(ITDException):
     text = 'not found'
@@ -49,23 +53,56 @@ class UnauthorizedError(AuthError):
     jecode = 'unauthorized'
 
 
+class RateLimitError(ITDException):
+    text = 'rate limit exceeded'
+    scode = 429
+
+    def __init__(self, retry_after: float = 0, scope: str | None = None):
+        self.retry_after = retry_after
+        self.scope = scope
+
+    @classmethod
+    def from_response(cls, response: 'Response') -> 'RateLimitError':
+        scope = response.json.get('scope') if isinstance(response.json, dict) else None
+        return cls(retry_after(response), scope or response.headers.get('x-ratelimit-scope'))
+
+    def __str__(self) -> str:
+        return f'{self.text}, retry after {self.retry_after}s' + (f' (scope {self.scope})' if self.scope else '')
+
+
+class LocalRateLimitError(RateLimitError):
+    text = 'request would exceed rate limit'  # raised by limiter before sending (LimiterConfig.block=False)
+
+
+def retry_after(response: 'Response') -> float:
+    """Seconds to wait after 429: retryAfter from the body (top level, not in error) or Retry-After header"""
+    value = response.json.get('retryAfter') if isinstance(response.json, dict) else None
+    if value is None:
+        value = response.headers.get('retry-after')
+    try:
+        return float(value) if value is not None else 0
+    except ValueError:
+        return 0
+
+
 def check_for_errors(response: 'Response', exceptions: tuple[type[ITDException]] | None = None):
-    for exc in (exceptions or ()) + BASE_AUTH_ERRORS:
+    for exc in (exceptions or ()) + BASE_ERRORS:
         if exc.scode == response.status_code:
-            raise exc
+            raise exc.from_response(response)
 
         if isinstance(response.json, dict):
             if isinstance(response.json.get('error'), dict):
                 if (exc.jecode and exc.jecode.upper() == response.json['error'].get('code')) or (
                     exc.jemessage and exc.jemessage == response.json['error'].get('message')
                 ):
-                    raise exc
+                    raise exc.from_response(response)
 
             if exc.jerror and exc.jerror == response.json.get('error'):
-                raise exc
+                raise exc.from_response(response)
 
             if exc.check and exc.check(response):
-                raise exc
+                raise exc.from_response(response)
 
 
 BASE_AUTH_ERRORS = (AccessExpiredError, AccessInvalidError, RefreshInvalidError, UnauthorizedError)
+BASE_ERRORS = BASE_AUTH_ERRORS + (RateLimitError,)
