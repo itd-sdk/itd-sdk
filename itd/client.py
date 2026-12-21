@@ -1,7 +1,9 @@
+from time import sleep
 from typing import TYPE_CHECKING
 
 from itd.auth import AuthHandler
-from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError
+from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError, retry_after
+from itd.limiter import Limiters, shared_limiters
 from itd.logger import get_logger
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
 from itd.utils import mask_text, nullable
@@ -26,9 +28,30 @@ class Client:
         else:
             self.api_session.headers.pop('Authorization', None)
 
+    @property
+    def limiters(self) -> Limiters:
+        return self.app.limiters if self.app else shared_limiters()
+
+    def _send(self, request: Request) -> Response:
+        """One request through the rate limiter, 429 is retried after retryAfter (429 is not counted by server)"""
+        limiters = self.limiters
+        key = limiters.key(request.method, request.path, auth='Authorization' in self.api_session.headers)
+        for attempt in range(limiters.config.retries + 1):
+            number = limiters.acquire(key)
+            res = request.send(self.api_session)
+            limiters.update(key, res, number)
+
+            wait = retry_after(res)
+            if res.status_code != 429 or attempt == limiters.config.retries or wait > limiters.config.max_retry_after:
+                return res
+            l.warning('rate limit on %s, retry after %ss (%s/%s)', request.path, wait, attempt + 1, limiters.config.retries)
+            if limiters.config.limiter is None:  # no limiter to wait in - wait here
+                sleep(wait)
+        return res
+
     def send_request(self, request: Request, exceptions: tuple[type[ITDException]] | None = None, *, autoupdate: bool = True) -> Response:
         def req() -> Response:
-            res = request.send(self.api_session)
+            res = self._send(request)
             self.auth_handler.update(res)
             self._sync_tokens()
             return res
