@@ -4,6 +4,7 @@ from itd.auth import AuthHandler
 from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError
 from itd.logger import get_logger
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
+from itd.utils import mask_text, nullable
 
 if TYPE_CHECKING:
     from itd.app import App
@@ -41,7 +42,7 @@ class Client:
 
         except AccessError:
             if autoupdate and self.auth_handler.can_autoupdate_access:
-                l.debug('autoupdate access %s -> %s', self.auth_handler.data.access, self.update_access_token())
+                l.debug('autoupdate access %s -> %s', nullable(mask_text, self.auth_handler.data.access), nullable(mask_text, self.update_access_token()))
                 return req().check_for_errors(exceptions)
             l.error('unable to autoupdate access')
             raise
@@ -61,7 +62,7 @@ class Client:
         self.auth_handler.authorize(access=access, refresh=refresh)
         self._sync_tokens()
 
-    def update_access_token(self):
+    def update_access_token(self) -> str | None:
         prev = self.auth_handler.data.access
         with self.auth_handler._lock:
             # get from file (maybe someone else updated for us)
