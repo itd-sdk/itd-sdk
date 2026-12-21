@@ -1,18 +1,23 @@
 """Rate limiter
 
-How the server limits requests (checked against ratelimit_probe logs, the model matched 76/76 responses):
+How the server limits requests (checked with ratelimit_probe):
 - sliding window counter: windows of 60s aligned to the wall clock minute,
-  estimate = requests_in_previous_window * part_of_previous_window_still_visible + requests_in_current_window
-- separate counter for every scope (method + path, server sends it as a regex in X-RateLimit-Scope) and IP,
-  requests with a token and without it are counted separately
+  estimate = requests_in_previous_window * part_of_previous_window_still_visible + requests_in_current_window,
+  request is let through if estimate + 1 <= limit (the model matched 76/76 responses of the probe)
+- counters are per IP, requests with a token and without it are counted separately
+- counters belong to server rules: many endpoints share one rule (eg the default one with limit 150 covers
+  posts/user/{u}, posts/{id}, notifications, profile...), so limiters are grouped by the limit value, like in 2.x.
+  Two rules may have the same limit (users/* and notifications/count both 40) - they are counted together, which
+  only makes waits a bit longer, never gives 429
 - every response has X-RateLimit-Limit / X-RateLimit-Remaining, 429 also has Retry-After and retryAfter in the body
-- 429 responses are not counted, so retrying after retryAfter is safe
+- 429 responses are not counted, so retrying is safe
 - requests rejected before the endpoint (eg 401 without token) get a common rule with a huge limit (~70000) - ignored
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from re import Pattern, compile
+from math import ceil, floor
+from re import compile
 from threading import Lock
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING
@@ -25,43 +30,79 @@ if TYPE_CHECKING:
 
 l = get_logger('limiter')
 
+_UUID = compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+
 
 class RateLimiter:
-    """Limiter of one server scope (method + path, with or without token). Base behavior - burst"""
+    """Limiter of one group of requests (one limit value, with or without token)
+
+    Counts the same estimate as the server: requests sent by us plus requests of other devices behind the same IP,
+    which are seen through X-RateLimit-Remaining of responses
+    """
 
     def __init__(self, config: 'LimiterConfig', limit: int, remaining: int):
         self.config = config
         self.limit = limit
-        self.remaining = remaining
-        self.blocked_until = 0.0  # monotonic, set by 429 (server retryAfter is exact)
-        self.exhausted_until = 0.0  # wall clock, when the limit is expected to free after remaining hit 0
-        self._sent = 0  # number of the last request let through
+        self.sent: list[float] = []  # wall time of requests counted by the server (ours and other devices)
+        self.blocked_until = 0.0  # monotonic, set by 429
+        self._number = 0  # number of the last request let through
         self._synced = 0  # number of the request whose response was applied last
         self._lock = Lock()
+        self._add(limit - remaining)  # spent before us, including the request whose response created the limiter
 
-    def _free_at(self) -> float:
-        """When a full window lets requests through again (wall clock)"""
-        # new window still counts the previous one almost fully: one request frees every window / limit seconds
-        # +margin: server clock may be a bit ahead (logs showed ~1.5s)
-        now = time()
-        return now - now % self.config.window + self.config.window + self.config.window / max(self.limit, 1) + self.config.clock_margin
+    @property
+    def capacity(self) -> int:
+        """How many requests per window this limiter allows itself"""
+        return self.limit
+
+    # server model
+
+    def _estimate(self, at: float, skew: float) -> float:
+        window = self.config.window
+        u = at + skew
+        start = floor(u / window) * window
+        prev = sum(1 for t in self.sent if start - window <= t + skew < start)
+        cur = sum(1 for t in self.sent if start <= t + skew <= u)
+        return prev * (1 - (u - start) / window) + cur
+
+    def estimate(self, at: float | None = None) -> float:
+        """Server estimate of used requests (worst of possible server clock skews)"""
+        at = time() if at is None else at
+        return max(self._estimate(at, 0), self._estimate(at, self.config.clock_margin))
+
+    def _free_at(self, now: float, skew: float, capacity: int) -> float:
+        """Earliest wall time when estimate + 1 <= capacity, if nothing else is sent"""
+        window = self.config.window
+        u = now + skew
+        start = floor(u / window) * window
+        prev = sum(1 for t in self.sent if start - window <= t + skew < start)
+        cur = sum(1 for t in self.sent if start <= t + skew <= u)
+        if prev * (1 - (u - start) / window) + cur + 1 <= capacity:
+            return now
+        if cur + 1 <= capacity and prev:  # previous window fades out during this one
+            return start + window * (1 - (capacity - 1 - cur) / prev) - skew
+        # next window: this one becomes the previous
+        return start + window + max(0.0, window * (1 - (capacity - 1) / cur)) - skew
 
     def _delay(self) -> float:
         """Seconds to wait before the next request (called under lock)"""
-        delay = self.blocked_until - monotonic()
-        if self.remaining <= 0:
-            delay = max(delay, self.exhausted_until - time())
-        return max(delay, 0)
+        now = time()
+        self.sent = [t for t in self.sent if t > now - 2 * self.config.window - self.config.clock_margin]
+        capacity = max(self.capacity, 1)
+        free_at = max(self._free_at(now, 0, capacity), self._free_at(now, self.config.clock_margin, capacity))
+        return max(free_at - now, self.blocked_until - monotonic(), 0)
+
+    def _add(self, count: float, at: float | None = None) -> None:
+        at = time() if at is None else at
+        self.sent.extend([at] * max(ceil(count - 1e-9), 0))
 
     def _take(self) -> int:
         """Count the request we are going to send (called under lock)"""
-        if self.remaining <= 0:  # time has passed while we had no fresh response: this request is a probe, others wait for its answer
-            self.exhausted_until = self._free_at()
-        self.remaining = max(self.remaining - 1, 0)
-        if self.remaining == 0 and self.exhausted_until < time():
-            self.exhausted_until = self._free_at()
-        self._sent += 1
-        return self._sent
+        self._add(1)
+        self._number += 1
+        return self._number
+
+    # interface
 
     def delay(self) -> float:
         """How long the next request would wait (nothing is taken)"""
@@ -87,59 +128,50 @@ class RateLimiter:
                     return self._take()
             if not block:
                 raise LocalRateLimitError(delay)
-            sleep(min(delay, 1))  # short naps: a response from another thread may update remaining meanwhile
+            sleep(min(delay, 1))  # short naps: a response from another thread may update the state meanwhile
 
     def sync(self, limit: int, remaining: int, number: int | None = None) -> None:
-        """Take the real state from response headers - the counter is shared with every device behind our IP
+        """Correct the estimate by response headers: whatever the server counted above ours was sent by other devices
 
         Args:
-            number (int | None): Number of the request (from acquire). Older responses are skipped,
-                requests sent after this one are still in flight and are subtracted
+            number (int | None): Number of the request (from acquire), older responses are skipped
         """
         with self._lock:
-            in_flight = 0
             if number is not None:
                 if number <= self._synced:
                     return
                 self._synced = number
-                in_flight = self._sent - number
             self.limit = limit
-            self.remaining = max(remaining - in_flight, 0)
-            if self.remaining <= 0 and self.exhausted_until < time():
-                self.exhausted_until = self._free_at()
+            # server remaining = limit - ceil(estimate after the request), so its estimate is above limit - remaining - 1
+            # (requests sent after this one are already in our estimate - so it never goes below the server)
+            self._add(limit - remaining - 1 - self.estimate())
 
     def on_limit(self, retry_after: float) -> None:
-        """429 received
-
-        Server retryAfter is the time till the end of the window, but the next window still counts this (full) one -
-        so one more window / limit is needed, otherwise the retry right at the window border gets 429 again
-        """
+        """429 received: the window is full for the server"""
         with self._lock:
-            self.remaining = 0
-            self.exhausted_until = 0
-            self.blocked_until = max(self.blocked_until, monotonic() + retry_after + self.config.window / max(self.limit, 1))
-
-
-class BurstRateLimiter(RateLimiter):
-    """Spends the whole limit as fast as possible, then waits for the window to end"""
+            self._add(self.limit - self.estimate())
+            self.blocked_until = max(self.blocked_until, monotonic() + retry_after)
 
 
 class SmoothRateLimiter(RateLimiter):
-    """Spreads requests evenly over the window
+    """Uses a part of the limit and spreads requests evenly over the window
 
     Args:
         share: Part of the limit to use (0.5 leaves a half for other devices behind the same IP)
     """
 
     def __init__(self, config: 'LimiterConfig', limit: int, remaining: int, share: float = 1):
-        super().__init__(config, limit, remaining)
         self.share = share
         self.last_request = 0.0
+        super().__init__(config, limit, remaining)
+
+    @property
+    def capacity(self) -> int:
+        return max(floor(self.limit * self.share), 1)
 
     @property
     def interval(self) -> float:
-        # -1: with exactly `limit` requests per window the server estimate sits right at the limit and gives 429 sometimes
-        return self.config.window / max(self.limit * self.share - 1, 1)
+        return self.config.window / self.capacity
 
     def _delay(self) -> float:
         return max(super()._delay(), self.last_request + self.interval - monotonic())
@@ -156,69 +188,88 @@ def smooth(share: float) -> Callable[..., RateLimiter]:
 
 @dataclass
 class LimiterConfig:
-    limiter: Callable[..., RateLimiter] | None = BurstRateLimiter  # None - do not limit (429 retries still work)
-    block: bool = True  # False - raise LocalRateLimitError instead of sleeping
-    retries: int = 3  # how many times to repeat a request after 429
+    limiter: Callable[..., RateLimiter] | None = None  # None - do not limit (429 is still retried), RateLimiter or smooth(share)
+    block: bool = True  # False - raise LocalRateLimitError instead of sleeping (eg for apps with UI)
+    retries: int = 3  # how many times to repeat a request after 429 (0 for apps with UI)
     max_retry_after: float = 120  # longer waits are not retried - RateLimitError is raised
     ignore_limit_above: int = 10_000  # common server rule (~70000) is not a limit of the endpoint
     window: float = 60
-    clock_margin: float = 2
+    clock_margin: float = 2  # server clock may be ahead (probe showed ~1.5s)
 
 
 class Limiters:
-    """Limiters of all scopes. Limits are per IP, so one instance is shared by every client of the app"""
+    """Limiters of all groups. Limits are per IP, so one instance is shared by every client of the app"""
 
     def __init__(self, config: LimiterConfig | None = None):
         self.config = config or LimiterConfig()
-        self._limiters: dict[str, RateLimiter] = {}
-        self._scopes: list[tuple[Pattern, str, str]] = []  # (path regex, method, scope) learned from X-RateLimit-Scope
+        self._limits: dict[str, int] = {}  # template -> limit, learned from responses
+        self._limiters: dict[str, RateLimiter] = {}  # 'limit auth|anon' -> limiter
         self._lock = Lock()
 
-    def key(self, method: str, path: str, auth: bool) -> str:
-        method, url = method.upper(), f'/api/{path}'
-        scope = next((scope for pattern, m, scope in self._scopes if m == method and pattern.match(url)), f'{method} {path}')
-        return f'{scope} {"auth" if auth else "anon"}'
+    @staticmethod
+    def template(method: str, path: str, template: str | None = None) -> str:
+        """Request template: given by the caller or the path with ids replaced"""
+        return f'{method.upper()} {template or _UUID.sub("{id}", path)}'
 
-    def acquire(self, key: str) -> int | None:
+    def _limit_of(self, template: str) -> int | None:
+        if (limit := self._limits.get(template)) is not None:
+            return limit
+        # unknown path: take the limit of a known path of the same shape (users/a -> users/b)
+        method, path = template.split(' ', 1)
+        parts = path.split('/')
+        similar = {
+            limit
+            for known, limit in self._limits.items()
+            if known.split(' ', 1)[0] == method
+            and len(other := known.split(' ', 1)[1].split('/')) == len(parts)
+            and other[0] == parts[0]
+            and sum(a != b for a, b in zip(other, parts)) == 1
+        }
+        return similar.pop() if len(similar) == 1 else None
+
+    def key(self, template: str, auth: bool) -> str | None:
+        """Limiter key, None if the limit of the request is not known yet"""
+        limit = self._limit_of(template)
+        return None if limit is None else f'{limit} {"auth" if auth else "anon"}'
+
+    def acquire(self, key: str | None) -> int | None:
         """Wait for the limiter of the key (or raise LocalRateLimitError if config.block is False)
 
         Returns:
-            int | None: Number of the request for update(), None if the limit is not known yet
+            int | None: Number of the request for update(), None if there is no limiter yet
         """
-        limiter = self._limiters.get(key)
-        if limiter is None:  # nothing known yet - first response will tell the limit
-            return None
-        return limiter.acquire(self.config.block)
+        limiter = self._limiters.get(key) if key else None
+        return None if limiter is None else limiter.acquire(self.config.block)
 
-    def update(self, key: str, response: 'Response', number: int | None = None) -> None:
-        """Apply rate limit headers of the response"""
+    def update(self, template: str, auth: bool, response: 'Response', key: str | None = None, number: int | None = None) -> None:
+        """Apply rate limit headers of the response
+
+        Args:
+            key (str | None): Key the request was acquired with - number is valid only for its limiter
+        """
         limit = _int(response.headers.get('x-ratelimit-limit'))
         remaining = _int(response.headers.get('x-ratelimit-remaining'))
         if limit is None or remaining is None or limit > self.config.ignore_limit_above or self.config.limiter is None:
             return
 
+        new_key = f'{limit} {"auth" if auth else "anon"}'
         with self._lock:
-            limiter = self._limiters.get(key)
+            self._limits[template] = limit
+            limiter = self._limiters.get(new_key)
+            created = limiter is None
             if limiter is None:
-                limiter = self._limiters[key] = self.config.limiter(self.config, limit, remaining)
-                l.debug('new limiter %s limit=%s', key, limit)
-        limiter.sync(limit, remaining, number)
-
+                limiter = self._limiters[new_key] = self.config.limiter(self.config, limit, remaining)
+                l.debug('new limiter %s', new_key)
+        if not created:  # new limiter already took remaining in __init__
+            limiter.sync(limit, remaining, number if key == new_key else None)
         if response.status_code == 429:
             limiter.on_limit(retry_after(response))
-            self._learn_scope(key, limiter, response)
 
-    def _learn_scope(self, key: str, limiter: RateLimiter, response: 'Response') -> None:
-        """Server tells the real scope only in 429: eg users/a and users/b may be one counter ^/api/users/[^/]+:GET"""
-        scope = response.headers.get('x-ratelimit-scope')
-        if not scope or ':' not in scope:
-            return
-        pattern, method = scope.rsplit(':', 1)
-        with self._lock:
-            if all(s != scope for _, _, s in self._scopes):
-                self._scopes.append((compile(pattern), method.upper(), scope))
-                l.debug('learned scope %s', scope)
-            self._limiters.setdefault(f'{scope} {key.rsplit(" ", 1)[1]}', limiter)  # requests matching the scope continue with this limiter (and its block)
+    def delay(self, method: str, path: str, auth: bool, template: str | None = None) -> float:
+        """How long a request would wait now (nothing is taken). 0 if its limit is not known yet"""
+        key = self.key(self.template(method, path, template), auth)
+        limiter = self._limiters.get(key) if key else None
+        return 0 if limiter is None else limiter.delay()
 
 
 def _int(value: str | None) -> int | None:

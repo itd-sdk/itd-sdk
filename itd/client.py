@@ -35,11 +35,13 @@ class Client:
     def _send(self, request: Request) -> Response:
         """One request through the rate limiter, 429 is retried after retryAfter (429 is not counted by server)"""
         limiters = self.limiters
-        key = limiters.key(request.method, request.path, auth='Authorization' in self.api_session.headers)
+        template = limiters.template(request.method, request.path, request.template)
+        auth = 'Authorization' in self.api_session.headers
         for attempt in range(limiters.config.retries + 1):
+            key = limiters.key(template, auth)
             number = limiters.acquire(key)
             res = request.send(self.api_session)
-            limiters.update(key, res, number)
+            limiters.update(template, auth, res, key, number)
 
             wait = retry_after(res)
             if res.status_code != 429 or attempt == limiters.config.retries or wait > limiters.config.max_retry_after:
