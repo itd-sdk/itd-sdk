@@ -1,5 +1,7 @@
+from dataclasses import dataclass, field
 from json import dumps
 from pathlib import Path
+from threading import Lock
 from typing import Self
 
 from filelock import FileLock
@@ -7,6 +9,7 @@ from platformdirs import user_data_path
 from pydantist import DantistModel
 
 from itd.client import Client
+from itd.limiter import LimiterConfig, Limiters, set_shared_limiters
 from itd.logger import get_logger
 
 l = get_logger('app')
@@ -29,12 +32,36 @@ class AppData(DantistModel):
             return cls()
 
 
+@dataclass
+class AppConfig:
+    """Settings shared by every client of the app"""
+
+    limiter: LimiterConfig = field(default_factory=LimiterConfig)
+
+
+_app_lock = Lock()
+
+
 class App:
-    def __init__(self, name: str):
+    _instance: 'App | None' = None
+
+    def __init__(self, name: str, config: AppConfig | None = None):
+        with _app_lock:
+            if App._instance is not None:
+                raise RuntimeError(f'app {App._instance.name} is already created in this process: one script = one app, get it via App.current()')
+            App._instance = self
+
         self.name = name
+        self.config = config or AppConfig()
+        self.limiters = Limiters(self.config.limiter)  # limits are per IP - shared by all clients
+        set_shared_limiters(self.limiters)  # clients created without app use them too
         self.data = AppData.load(self.file)
         self._lock = FileLock(self.file.with_suffix('.lock'), timeout=60)
         self._clients: dict[str, Client] = {}
+
+    @classmethod
+    def current(cls) -> 'App | None':
+        return cls._instance
 
     def _get_client(self, name: str) -> Client:
         if name not in self._clients:
