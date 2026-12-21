@@ -6,9 +6,9 @@ How the server limits requests (checked with ratelimit_probe):
   request is let through if estimate + 1 <= limit (the model matched 76/76 responses of the probe)
 - counters are per IP, requests with a token and without it are counted separately
 - counters belong to server rules: many endpoints share one rule (eg the default one with limit 150 covers
-  posts/user/{u}, posts/{id}, notifications, profile...), so limiters are grouped by the limit value, like in 2.x.
-  Two rules may have the same limit (users/* and notifications/count both 40) - they are counted together, which
-  only makes waits a bit longer, never gives 429
+  posts/user/{u}, posts/{id}, notifications, profile...). Rules are listed in GROUPS (from ratelimit_probe),
+  limit values still come from headers - they change more often than rules. Paths not in GROUPS are grouped by
+  the limit value, like in 2.x (two rules with the same limit are then counted together - only longer waits)
 - every response has X-RateLimit-Limit / X-RateLimit-Remaining, 429 also has Retry-After and retryAfter in the body
 - 429 responses are not counted, so retrying is safe
 - requests rejected before the endpoint (eg 401 without token) get a common rule with a huge limit (~70000) - ignored
@@ -31,6 +31,22 @@ if TYPE_CHECKING:
 l = get_logger('limiter')
 
 _UUID = compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+
+# server rules (ratelimit_probe, groups phase, 2026-12-22): requests of one group share one counter
+# matched against 'METHOD template', ids in templates are {id}. Limits in comments are for reference only
+GROUPS = {
+    'default': r'^GET (posts/user/[^/]+(/liked)?|posts/\{id\}|notifications|profile|platform/announcements|v1/subscription(/methods)?)$',  # 150
+    'feed': r'^GET posts$',  # 90
+    'comments': r'^GET posts/\{id\}/comments$',  # 80
+    'hashtag-posts': r'^GET hashtags/[^/]+/posts$',  # 50
+    'users': r'^GET users(/|$)',  # 40
+    'notifications-meta': r'^GET notifications/(count|settings)$',  # 40, but not with users
+    'auth': r'^GET v1/auth/(sessions|captcha/provider)$',  # 35
+    'search': r'^GET search$',  # 25
+    'trending': r'^GET hashtags/trending$',  # 13
+    'verification': r'^GET verification/status$',  # 6
+}
+_GROUPS = [(name, compile(pattern)) for name, pattern in GROUPS.items()]
 
 
 class RateLimiter:
@@ -202,8 +218,8 @@ class Limiters:
 
     def __init__(self, config: LimiterConfig | None = None):
         self.config = config or LimiterConfig()
-        self._limits: dict[str, int] = {}  # template -> limit, learned from responses
-        self._limiters: dict[str, RateLimiter] = {}  # 'limit auth|anon' -> limiter
+        self._limits: dict[str, int] = {}  # template -> limit, learned from responses (for paths not in GROUPS)
+        self._limiters: dict[str, RateLimiter] = {}  # 'group auth|anon' or 'limit:N auth|anon' -> limiter
         self._lock = Lock()
 
     @staticmethod
@@ -227,10 +243,19 @@ class Limiters:
         }
         return similar.pop() if len(similar) == 1 else None
 
+    @staticmethod
+    def group(template: str) -> str | None:
+        return next((name for name, pattern in _GROUPS if pattern.match(template)), None)
+
+    def _group_key(self, template: str, limit: int | None) -> str | None:
+        if group := self.group(template):
+            return group
+        return None if limit is None else f'limit:{limit}'
+
     def key(self, template: str, auth: bool) -> str | None:
-        """Limiter key, None if the limit of the request is not known yet"""
-        limit = self._limit_of(template)
-        return None if limit is None else f'{limit} {"auth" if auth else "anon"}'
+        """Limiter key, None if the request is not in GROUPS and its limit is not known yet"""
+        group = self._group_key(template, self._limit_of(template))
+        return None if group is None else f'{group} {"auth" if auth else "anon"}'
 
     def acquire(self, key: str | None) -> int | None:
         """Wait for the limiter of the key (or raise LocalRateLimitError if config.block is False)
@@ -252,7 +277,7 @@ class Limiters:
         if limit is None or remaining is None or limit > self.config.ignore_limit_above or self.config.limiter is None:
             return
 
-        new_key = f'{limit} {"auth" if auth else "anon"}'
+        new_key = f'{self._group_key(template, limit)} {"auth" if auth else "anon"}'
         with self._lock:
             self._limits[template] = limit
             limiter = self._limiters.get(new_key)
@@ -261,6 +286,14 @@ class Limiters:
                 limiter = self._limiters[new_key] = self.config.limiter(self.config, limit, remaining)
                 l.debug('new limiter %s', new_key)
         if not created:  # new limiter already took remaining in __init__
+            if limit != limiter.limit and not new_key.startswith('limit:'):
+                l.warning(
+                    'rate limit group %s: %s has limit %s, others had %s - server rules changed? (GROUPS in itd/limiter.py)',
+                    new_key,
+                    template,
+                    limit,
+                    limiter.limit,
+                )
             limiter.sync(limit, remaining, number if key == new_key else None)
         if response.status_code == 429:
             limiter.on_limit(retry_after(response))
