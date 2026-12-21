@@ -16,7 +16,6 @@ class Client:
         self.app = app
         self.name = name
         self.auth_handler = AuthHandler(self)
-        self.auth_handler.sync()
         self.api_session = init_api_session()
 
     def _sync_tokens(self):
