@@ -12,7 +12,7 @@ l = get_logger('client')
 
 
 class Client:
-    def __init__(self, name: str, app: App | None = None):
+    def __init__(self, name: str, app: 'App | None' = None):
         self.app = app
         self.name = name
         self.auth_handler = AuthHandler(self)

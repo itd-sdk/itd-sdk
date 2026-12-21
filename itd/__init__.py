@@ -17,6 +17,7 @@ iiii    iii     ttt    dd           dd
                              ИТД: @fdg
 """
 
+from itd.app import App
 from itd.client import Client
 
-__all__ = ['Client']
+__all__ = ['Client', 'App']
