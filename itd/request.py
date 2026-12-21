@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from json import JSONDecodeError
 from typing import Any, Literal, cast
@@ -32,6 +33,7 @@ class Response:
     text: str | None = None
     json: dict | None = None
     cookies: dict[str, str | None] | None = None
+    headers: Mapping[str, str] = field(default_factory=dict)  # case-insensitive (requests CaseInsensitiveDict)
 
     def check_for_errors(self, exceptions: tuple[type[ITDException]] | None = None) -> 'Response':
         check_for_errors(self, exceptions)
@@ -83,7 +85,7 @@ def send_request(session: Session, request: Request) -> Response:
 
     l.log(level, f'< [{color}]%s[/] {"%s" if json else "[green]%s[/]"}', res.status_code, json or f'\n"""\n{res.text}\n"""')
 
-    return Response(request, res.status_code, res.text, json, res.cookies.get_dict())  # todo/verify: do not store text if json parsed scsfully
+    return Response(request, res.status_code, res.text, json, res.cookies.get_dict(), res.headers)  # todo/verify: do not store text if json parsed scsfully
 
 
 def check_access_token(access: str) -> bool:
