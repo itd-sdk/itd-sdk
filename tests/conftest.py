@@ -1,0 +1,104 @@
+"""Offline tests: no network, data directory is temporary"""
+
+import os
+from tempfile import mkdtemp
+
+os.environ['XDG_DATA_HOME'] = mkdtemp(prefix='itd-tests-')  # before importing itd: it computes data path on import
+
+import json
+import re
+from threading import Lock
+from time import time
+
+import pytest
+from requests import Response as RequestsResponse
+from requests.adapters import BaseAdapter
+from requests.structures import CaseInsensitiveDict
+
+from itd.app import App
+from itd.limiter import Limiters, set_shared_limiters
+
+
+class FakeServer(BaseAdapter):
+    """ИТД rate limits as seen in ratelimit_probe logs, but with short windows
+
+    sliding window counter aligned to the wall clock, counter per scope and with/without token,
+    429 is not counted, retryAfter = till the end of the window, unauthorized requests get a common huge limit
+    """
+
+    def __init__(self, limits: dict[str, int], window: float = 2):
+        super().__init__()
+        self.limits = limits  # scope regex -> limit, eg {'^/api/users/[^/]+': 5}
+        self.window = window
+        self.counters: dict[tuple[str, bool, float], int] = {}  # (scope, auth, window start) -> requests
+        self.calls: list[tuple[str, int]] = []  # (path, status)
+        self._lock = Lock()
+
+    def _status(self, scope: str, auth: bool, limit: int) -> tuple[int, int, float]:
+        now = time()
+        start = now - now % self.window
+        prev = self.counters.get((scope, auth, start - self.window), 0)
+        cur = self.counters.get((scope, auth, start), 0)
+        estimate = prev * (self.window - (now - start)) / self.window + cur
+        if estimate + 1 > limit:
+            return 429, 0, start + self.window - now
+        self.counters[(scope, auth, start)] = cur + 1
+        return 200, max(0, limit - int(-(-(estimate + 1) // 1))), 0
+
+    def send(self, request, **kwargs):
+        path = re.sub(r'^https://[^/]+', '', request.url.split('?')[0])
+        auth = 'Authorization' in request.headers
+        with self._lock:
+            scope = next((s for s in self.limits if re.match(s, path)), None)
+            if path.startswith('/api/users/me') and not auth:
+                status, body, headers = 401, {'error': 'Требуется авторизация'}, {'X-RateLimit-Limit': '70000', 'X-RateLimit-Remaining': '66000'}
+            elif scope is None:
+                status, body, headers = 200, {'data': {}}, {}
+            else:
+                limit = self.limits[scope]
+                status, remaining, wait = self._status(scope, auth, limit)
+                headers = {'X-RateLimit-Limit': str(limit), 'X-RateLimit-Remaining': str(remaining)}
+                body = {'data': {}}
+                if status == 429:
+                    full = f'{scope}:{request.method}'
+                    headers.update({'Retry-After': str(int(wait)), 'X-RateLimit-Scope': full})
+                    body = {'code': 'RATE_LIMIT_EXCEEDED', 'retryAfter': round(wait, 2), 'error': 'Too Many Requests', 'scope': full}
+            self.calls.append((path, status))
+
+        res = RequestsResponse()
+        res.status_code = status
+        res.headers = CaseInsensitiveDict(headers)
+        res._content = json.dumps(body).encode()
+        res.url = request.url
+        res.request = request
+        return res
+
+    def close(self):
+        pass
+
+    def count(self, status: int) -> int:
+        return sum(1 for _, s in self.calls if s == status)
+
+
+@pytest.fixture(autouse=True)
+def fresh_app():
+    """One app per process: every test starts without an app and with clean shared limiters"""
+    App._instance = None
+    set_shared_limiters(Limiters())
+    yield
+    App._instance = None
+    set_shared_limiters(Limiters())
+
+
+@pytest.fixture
+def server():
+    return FakeServer({'^/api/hashtags/trending': 5, '^/api/users/[^/]+': 4}, window=2)
+
+
+@pytest.fixture
+def connect(server):
+    def connect(client):
+        client.api_session.mount('https://', server)
+        return client
+
+    return connect
