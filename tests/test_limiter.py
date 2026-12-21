@@ -48,20 +48,20 @@ def test_smooth_share(server, connect):
     client = connect(app_with('share', limiter=smooth(0.5)).new_client('main'))
 
     get(client, 'hashtags/trending')
-    limiter = client.limiters._limiters['5 anon']
+    limiter = client.limiters._limiters['trending anon']
     assert limiter.capacity == 2  # half of 5 - the rest is left for other devices behind the IP
     assert limiter.interval == pytest.approx(1)
 
 
-def test_same_limit_is_one_limiter(server, connect):
-    """Default server rule covers many endpoints with one counter - grouped by the limit value"""
+def test_group_from_table(server, connect):
+    """Default server rule covers many endpoints with one counter - GROUPS puts them into one limiter"""
     client = connect(app_with('group').new_client('main'))
 
     get(client, 'posts/user/someone')
     get(client, f'posts/{uuid4()}')
     get(client, 'profile')
 
-    assert list(client.limiters._limiters) == ['6 anon']
+    assert list(client.limiters._limiters) == ['default anon']
 
 
 def test_default_rule_has_no_429(server, connect):
@@ -73,12 +73,36 @@ def test_default_rule_has_no_429(server, connect):
     assert server.count(429) <= 1
 
 
-def test_two_rules_with_same_limit_are_safe(server, connect):
-    """users/* and notifications/count have the same limit but different counters: counted together - only longer waits"""
+def test_two_rules_with_same_limit_are_separate(server, connect):
+    """users/* and notifications/count have the same limit but different counters - different groups in GROUPS"""
     client = connect(app_with('two').new_client('main'))
 
     assert [s for i in range(12) for s in get(client, ['users/someone', 'notifications/count'][i % 2])] == [200] * 12
+    assert set(client.limiters._limiters) == {'users anon', 'notifications-meta anon'}
     assert server.count(429) == 0
+
+
+def test_path_not_in_table_grouped_by_limit(server, connect):
+    """Endpoint missing in GROUPS is still limited: by the limit value, like in 2.x"""
+    client = connect(app_with('fallback').new_client('main'))
+    limiters = client.limiters
+
+    assert limiters.key(limiters.template('get', 'other/first'), False) is None  # nothing known before the first response
+    get(client, 'other/first')
+
+    assert limiters.key(limiters.template('get', 'other/second'), False) == 'limit:7 anon'  # same shape - same limit
+    assert list(limiters._limiters) == ['limit:7 anon']
+
+
+def test_warns_when_group_limits_differ(server, connect, caplog):
+    """Paths of one group with different limits mean the server rules changed and GROUPS is outdated"""
+    client = connect(app_with('outdated').new_client('main'))
+
+    with caplog.at_level('WARNING', logger='itd.limiter'):
+        get(client, 'v1/auth/sessions')
+        get(client, 'v1/auth/captcha/provider')
+
+    assert any('server rules changed' in r.getMessage() for r in caplog.records)
 
 
 def test_different_limits_wait_in_parallel(server, connect):
@@ -97,15 +121,12 @@ def test_different_limits_wait_in_parallel(server, connect):
     assert elapsed < 12 / 4 * 2 * 1.5  # users: 4 per 2s window -> ~6s; burst + wait-for-window-end took ~2x
 
 
-def test_unknown_username_uses_known_limit(server, connect):
+def test_any_user_is_in_users_group(server, connect):
     """Crawling many users must be limited from the first request of each new user"""
-    client = connect(app_with('crawl').new_client('main'))
-    limiters = client.limiters
+    limiters = connect(app_with('crawl').new_client('main')).limiters
 
-    get(client, 'users/first')
-
-    assert limiters.key(limiters.template('get', 'users/second'), False) == '4 anon'
-    assert limiters.key(limiters.template('get', f'posts/{uuid4()}'), False) is None  # unknown shape - no guess
+    assert limiters.key(limiters.template('get', 'users/anyone'), False) == 'users anon'
+    assert limiters.key(limiters.template('get', f'posts/{uuid4()}'), True) == 'default auth'
 
 
 def test_template_from_request(server, connect):
@@ -127,7 +148,7 @@ def test_clients_of_app_share_limiter(server, connect):
     [t.join() for t in threads]
 
     assert results == [200] * 18
-    assert list(app.limiters._limiters) == ['5 anon']
+    assert list(app.limiters._limiters) == ['trending anon']
     # first requests go before any limit is known, so a couple of 429 is possible (not counted by server, retried inside)
     assert server.count(429) <= 4
 
@@ -141,7 +162,7 @@ def test_with_and_without_token_are_separate(server, connect):
     get(anon, 'hashtags/trending')
     get(authed, 'hashtags/trending')
 
-    assert set(app.limiters._limiters) == {'5 anon', '5 auth'}
+    assert set(app.limiters._limiters) == {'trending anon', 'trending auth'}
 
 
 def test_common_huge_limit_is_ignored(server, connect):
@@ -192,4 +213,4 @@ def test_client_without_app_uses_app_limiters(server, connect):
     get(client, 'hashtags/trending')
 
     assert client.limiters is app.limiters
-    assert list(app.limiters._limiters) == ['5 anon']
+    assert list(app.limiters._limiters) == ['trending anon']

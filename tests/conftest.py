@@ -97,6 +97,9 @@ RULES = {
     r'^/api/users(/|$)': 4,
     r'^/api/notifications/(count|settings)$': 4,  # same limit as users, but another counter
     r'^/api/(posts/user/[^/]+(/liked)?|posts/[0-9a-f-]{36}|notifications|profile)$': 6,  # default rule
+    r'^/api/other(/|$)': 7,  # not in GROUPS of the limiter
+    r'^/api/v1/auth/sessions$': 3,  # one group in GROUPS, but different limits here - rules "changed"
+    r'^/api/v1/auth/captcha/provider$': 2,
 }
 
 
