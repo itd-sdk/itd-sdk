@@ -1,6 +1,8 @@
 from json import dumps
 from pathlib import Path
+from typing import Self
 
+from filelock import FileLock
 from platformdirs import user_data_path
 from pydantist import DantistModel
 
@@ -19,7 +21,7 @@ class AppData(DantistModel):
         path.write_text(dumps(self.to_dict()))
 
     @classmethod
-    def load(cls, path: Path):
+    def load(cls, path: Path) -> Self:
         try:
             return cls.from_json(path.read_text())
         except ValueError:
@@ -30,7 +32,8 @@ class AppData(DantistModel):
 class App:
     def __init__(self, name: str):
         self.name = name
-        self.data: AppData = AppData.load(self.file)
+        self.data = AppData.load(self.file)
+        self._lock = FileLock(self.file.with_suffix('.lock'), timeout=60)
         self._clients: dict[str, Client] = {}
 
     def _get_client(self, name: str) -> Client:
@@ -47,19 +50,29 @@ class App:
         return file
 
     def new_client(self, name: str) -> Client:
-        if name not in self.data.clients:
-            self.data.clients.append(name)
-            self.data.save(self.file)
+        with self._lock:
+            self.data = AppData.load(self.file)
+
+            if name not in self.data.clients:
+                self.data.clients.append(name)
+                self.data.save(self.file)
+
         return self._get_client(name)
 
     def set_current_client(self, client: str | Client) -> None:
-        if isinstance(client, str):
-            if client not in self.data.clients:
+        with self._lock:
+            self.data = AppData.load(self.file)
+
+            if isinstance(client, str):
+                c = client
+            else:
+                c = client.name
+
+            if c not in self.data.clients:
                 raise ValueError('client not found')
-            self.data.current_client = client
-        else:
-            self.data.current_client = client.name
-        self.data.save(self.file)
+
+            self.data.current_client = c
+            self.data.save(self.file)
 
     @property
     def current_client(self) -> Client | None:
