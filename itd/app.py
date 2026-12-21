@@ -47,12 +47,18 @@ class App:
         return file
 
     def new_client(self, name: str) -> Client:
-        self.data.clients.append(name)
-        self.data.save(self.file)
+        if name not in self.data.clients:
+            self.data.clients.append(name)
+            self.data.save(self.file)
         return self._get_client(name)
 
     def set_current_client(self, client: str | Client) -> None:
-        self.data.current_client = client if isinstance(client, str) else client.name
+        if isinstance(client, str):
+            if client not in self.data.clients:
+                raise ValueError('client not found')
+            self.data.current_client = client
+        else:
+            self.data.current_client = client.name
         self.data.save(self.file)
 
     @property
