@@ -9,7 +9,7 @@ from platformdirs import user_data_path
 from pydantist import DantistModel
 
 from itd.client import Client
-from itd.limiter import LimiterConfig, Limiters, set_shared_limiters
+from itd.limiter import LimiterConfig, Limiters
 from itd.logger import get_logger
 
 l = get_logger('app')
@@ -48,13 +48,12 @@ class App:
     def __init__(self, name: str, config: AppConfig | None = None):
         with _app_lock:
             if App._instance is not None:
-                raise RuntimeError(f'app {App._instance.name} is already created in this process: one script = one app, get it via App.current()')
+                raise RuntimeError(f'app {App._instance.name} is already created in this process, get it via App.current()')
             App._instance = self
 
         self.name = name
         self.config = config or AppConfig()
         self.limiters = Limiters(self.config.limiter)  # limits are per IP - shared by all clients
-        set_shared_limiters(self.limiters)  # clients created without app use them too
         self.data = AppData.load(self.file)
         self._lock = FileLock(self.file.with_suffix('.lock'), timeout=60)
         self._clients: dict[str, Client] = {}

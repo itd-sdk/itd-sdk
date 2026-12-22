@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 from itd.auth import AuthHandler
 from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError, retry_after
-from itd.limiter import Limiters, shared_limiters
+from itd.limiter import Limiters
 from itd.logger import get_logger
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
 from itd.utils import mask_text, nullable
@@ -29,27 +29,29 @@ class Client:
             self.api_session.headers.pop('Authorization', None)
 
     @property
-    def limiters(self) -> Limiters:
-        return self.app.limiters if self.app else shared_limiters()
+    def limiters(self) -> Limiters | None:
+        return self.app.limiters if self.app else None
 
     def _send(self, request: Request) -> Response:
         """One request through the rate limiter, 429 is retried after retryAfter (429 is not counted by server)"""
         limiters = self.limiters
-        template = limiters.template(request.method, request.path, request.template)
-        auth = 'Authorization' in self.api_session.headers
-        for attempt in range(limiters.config.retries + 1):
-            key = limiters.key(template, auth)
-            number = limiters.acquire(key, template)
-            res = request.send(self.api_session)
-            limiters.update(template, auth, res, key, number)
+        if limiters:
+            template = limiters.template(request.method, request.path, request.template)
+            auth = 'Authorization' in self.api_session.headers
+            for attempt in range(limiters.config.retries + 1):
+                key = limiters.key(template, auth)
+                number = limiters.acquire(key, template)
+                res = request.send(self.api_session)
+                limiters.update(template, auth, res, key, number)
 
-            wait = retry_after(res)
-            if res.status_code != 429 or attempt == limiters.config.retries or wait > limiters.config.max_retry_after:
-                return res
-            l.warning('rate limit on %s, retry after %ss (%s/%s)', request.path, wait, attempt + 1, limiters.config.retries)
-            if limiters.config.limiter is None:  # no limiter to wait in - wait here
-                sleep(wait)
-        return res
+                wait = retry_after(res)
+                if res.status_code != 429 or attempt == limiters.config.retries or wait > limiters.config.max_retry_after:
+                    return res
+                l.warning('rate limit on %s, retry after %ss (%s/%s)', request.path, wait, attempt + 1, limiters.config.retries)
+                if limiters.config.limiter is None:  # no limiter to wait in - wait here
+                    sleep(wait)
+            return res
+        return request.send(self.api_session)
 
     def send_request(self, request: Request, exceptions: tuple[type[ITDException]] | None = None, *, autoupdate: bool = True) -> Response:
         def req() -> Response:

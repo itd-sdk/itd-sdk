@@ -58,7 +58,7 @@ GROUPS = {
     'file-delete': r'^DELETE files/\{id\}$',  # 15 (seen only with an invalid id)
     'create-comment': r'^POST posts/\{id\}/comments$',  # 14
     'follow': r'^(POST|DELETE) users/[^/]+/follow$',  # 7
-    'create-post': r'^POST posts$',  # 5
+    'create-post': r'^POST posts$'  # 5
 }
 
 _GROUPS = [(name, compile(pattern)) for name, pattern in GROUPS.items()]
@@ -316,7 +316,7 @@ class Limiters:
                         new_key,
                         template,
                         limit,
-                        limiter.limit,
+                        limiter.limit
                     )
                 limiter.sync(limit, remaining, number if key == new_key else None)
 
@@ -341,16 +341,3 @@ def _int(value: str | None) -> int | None:
         return int(value) if value is not None else None
     except ValueError:
         return None
-
-
-_shared = Limiters()
-
-
-def shared_limiters() -> Limiters:
-    """Limiters for clients without an app (App replaces them with its own on creation)"""
-    return _shared
-
-
-def set_shared_limiters(limiters: Limiters) -> None:
-    global _shared
-    _shared = limiters
