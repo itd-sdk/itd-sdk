@@ -225,8 +225,8 @@ def test_write_groups_from_table():
     assert Limiters.group('POST users/follow-status') == 'default'
 
 
-def test_hidden_comment_limit(server, connect):
-    """Anti-spam of comments (5 per window with replies) has no headers: limiter knows it and waits instead of 429"""
+def test_action_limit_is_waited(server, connect):
+    """Action limit of comments (5 per window with replies) has no headers: 429 is waited by retryAfter and retried"""
     client = connect(app_with('spam').new_client('main'))
     post, comment = uuid4(), uuid4()
 
@@ -236,23 +236,23 @@ def test_hidden_comment_limit(server, connect):
         statuses.append(client.send_request(Request('post', path)).status_code)
 
     assert statuses == [200] * 8
-    assert server.count(429) == 0
+    assert server.count(429) > 0
 
 
-def test_hidden_limit_429_does_not_block_group(server, connect):
-    """429 of the anti-spam comes with remaining of the default rule - other requests of the rule must not wait for it"""
+def test_action_limit_429_does_not_block_group(server, connect):
+    """429 of an action limit comes with remaining of the default rule - other requests of the rule must not wait for it"""
     client = connect(app_with('spam-group', limiter=RateLimiter).new_client('main'))
     client.limiters.config.retries = 0
     post = uuid4()
 
-    for _ in range(5):  # fill the anti-spam behind the limiter's back
+    for _ in range(5):  # fill the action limit
         server._spam_wait(f'POST /api/posts/{post}/comments', False)
     assert client._send(Request('post', f'comments/{uuid4()}/replies')).status_code == 429
 
     start = monotonic()
     assert get(client, 'profile') == [200]  # default rule, same as replies
     assert monotonic() - start < 0.5
-    assert client.limiters.delay('post', f'posts/{post}/comments', False) > 0  # but comments wait
+    assert client.limiters.delay('post', f'comments/{uuid4()}/replies', False) > 0  # but replies wait
 
 
 def test_unknown_limit_blocks_only_its_requests(server, connect):

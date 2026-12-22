@@ -135,10 +135,10 @@ RULES = {
 }
 
 
-# anti-spam like on the real server: 5 comments and replies together per window, by an exact log
+# action limits like on the real server: 5 comments and replies together per window, by an exact log
 SPAM = {
     r'^POST /api/(posts/[0-9a-f-]{36}/comments|comments/[0-9a-f-]{36}/replies)$': 5,
-    r'^POST /api/other/spam$': 1,  # not in HIDDEN of the limiter
+    r'^POST /api/other/spam$': 1,  # action limit of another request
 }
 
 
