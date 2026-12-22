@@ -39,7 +39,7 @@ class Client:
         auth = 'Authorization' in self.api_session.headers
         for attempt in range(limiters.config.retries + 1):
             key = limiters.key(template, auth)
-            number = limiters.acquire(key)
+            number = limiters.acquire(key, template)
             res = request.send(self.api_session)
             limiters.update(template, auth, res, key, number)
 

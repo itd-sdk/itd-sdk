@@ -220,6 +220,7 @@ class Limiters:
         self.config = config or LimiterConfig()
         self._limits: dict[str, int] = {}  # template -> limit, learned from responses (for paths not in GROUPS)
         self._limiters: dict[str, RateLimiter] = {}  # 'group auth|anon' or 'limit:N auth|anon' -> limiter
+        self._blocked: dict[str, float] = {}  # template -> monotonic time: 429 of an unknown limit blocks only its requests
         self._lock = Lock()
 
     @staticmethod
@@ -257,12 +258,17 @@ class Limiters:
         group = self._group_key(template, self._limit_of(template))
         return None if group is None else f'{group} {"auth" if auth else "anon"}'
 
-    def acquire(self, key: str | None) -> int | None:
-        """Wait for the limiter of the key (or raise LocalRateLimitError if config.block is False)
+    def acquire(self, key: str | None, template: str | None = None) -> int | None:
+        """Wait for the limiters of the request (or raise LocalRateLimitError if config.block is False)
 
         Returns:
-            int | None: Number of the request for update(), None if there is no limiter yet
+            int | None: Number of the request for update(), None if there is no limiter of the key yet
         """
+        if template is not None:
+            if (blocked := self._blocked.get(template, 0) - monotonic()) > 0:
+                if not self.config.block:
+                    raise LocalRateLimitError(blocked)
+                sleep(blocked)
         limiter = self._limiters.get(key) if key else None
         return None if limiter is None else limiter.acquire(self.config.block)
 
@@ -272,37 +278,48 @@ class Limiters:
         Args:
             key (str | None): Key the request was acquired with - number is valid only for its limiter
         """
+        if self.config.limiter is None:
+            return
         limit = _int(response.headers.get('x-ratelimit-limit'))
         remaining = _int(response.headers.get('x-ratelimit-remaining'))
-        if limit is None or remaining is None or limit > self.config.ignore_limit_above or self.config.limiter is None:
-            return
+        if limit is not None and limit > self.config.ignore_limit_above:
+            limit = remaining = None
 
-        new_key = f'{self._group_key(template, limit)} {"auth" if auth else "anon"}'
-        with self._lock:
-            self._limits[template] = limit
-            limiter = self._limiters.get(new_key)
-            created = limiter is None
-            if limiter is None:
-                limiter = self._limiters[new_key] = self.config.limiter(self.config, limit, remaining)
-                l.debug('new limiter %s', new_key)
-        if not created:  # new limiter already took remaining in __init__
-            if limit != limiter.limit and not new_key.startswith('limit:'):
-                l.warning(
-                    'rate limit group %s: %s has limit %s, others had %s - server rules changed? (GROUPS in itd/limiter.py)',
-                    new_key,
-                    template,
-                    limit,
-                    limiter.limit,
-                )
-            limiter.sync(limit, remaining, number if key == new_key else None)
+        limiter = None
+        if limit is not None and remaining is not None:
+            new_key = f'{self._group_key(template, limit)} {"auth" if auth else "anon"}'
+            with self._lock:
+                self._limits[template] = limit
+                limiter = self._limiters.get(new_key)
+                created = limiter is None
+                if limiter is None:
+                    limiter = self._limiters[new_key] = self.config.limiter(self.config, limit, remaining)
+                    l.debug('new limiter %s', new_key)
+            if not created:  # new limiter already took remaining in __init__
+                if limit != limiter.limit and not new_key.startswith('limit:'):
+                    l.warning(
+                        'rate limit group %s: %s has limit %s, others had %s - server rules changed? (GROUPS in itd/limiter.py)',
+                        new_key,
+                        template,
+                        limit,
+                        limiter.limit,
+                    )
+                limiter.sync(limit, remaining, number if key == new_key else None)
+
         if response.status_code == 429:
-            limiter.on_limit(retry_after(response))
+            wait = retry_after(response)
+            if limiter is not None and not remaining:  # the rule from headers is exhausted
+                limiter.on_limit(wait)
+            else:
+                l.warning('429 on %s while its rate limit is not exhausted - another limit, only these requests wait', template)
+                self._blocked[template] = monotonic() + wait
 
     def delay(self, method: str, path: str, auth: bool, template: str | None = None) -> float:
         """How long a request would wait now (nothing is taken). 0 if its limit is not known yet"""
-        key = self.key(self.template(method, path, template), auth)
+        template = self.template(method, path, template)
+        key = self.key(template, auth)
         limiter = self._limiters.get(key) if key else None
-        return 0 if limiter is None else limiter.delay()
+        return max(limiter.delay() if limiter else 0, self._blocked.get(template, 0) - monotonic(), 0)
 
 
 def _int(value: str | None) -> int | None:
