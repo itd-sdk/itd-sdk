@@ -75,8 +75,13 @@ class LocalRateLimitError(RateLimitError):
 
 
 def retry_after(response: 'Response') -> float:
-    """Seconds to wait after 429: retryAfter from the body (top level, not in error) or Retry-After header"""
-    value = response.json.get('retryAfter') if isinstance(response.json, dict) else None
+    """Seconds to wait after 429: retryAfter from the body or Retry-After header
+
+    Rate limit rules put retryAfter on the top level, anti-spam limits (comments) - inside error
+    """
+    json = response.json if isinstance(response.json, dict) else {}
+    error = json.get('error') if isinstance(json.get('error'), dict) else {}
+    value = json.get('retryAfter', error.get('retryAfter'))
     if value is None:
         value = response.headers.get('retry-after')
     try:
