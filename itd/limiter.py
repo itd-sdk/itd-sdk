@@ -32,10 +32,14 @@ l = get_logger('limiter')
 
 _UUID = compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
 
-# server rules (ratelimit_probe, groups phase, 2026-12-22): requests of one group share one counter
+# server rules (ratelimit_probe, phases groups and writes, 2026-12-22): requests of one group share one counter
 # matched against 'METHOD template', ids in templates are {id}. Limits in comments are for reference only
 GROUPS = {
-    'default': r'^GET (posts/user/[^/]+(/liked)?|posts/\{id\}|notifications|profile|platform/announcements|v1/subscription(/methods)?)$',  # 150
+    'default': (  # 150
+        r'^(GET (posts/user/[^/]+(/liked)?|posts/\{id\}|notifications|profile|platform/announcements|v1/subscription(/methods)?)'
+        r'|PUT posts/\{id\}|DELETE posts/\{id\}|POST posts/\{id\}/restore|PATCH comments/\{id\}|DELETE comments/\{id\}'
+        r'|POST comments/\{id\}/replies|POST users/follow-status)$'
+    ),
     'feed': r'^GET posts$',  # 90
     'comments': r'^GET posts/\{id\}/comments$',  # 80
     'hashtag-posts': r'^GET hashtags/[^/]+/posts$',  # 50
@@ -45,7 +49,22 @@ GROUPS = {
     'search': r'^GET search$',  # 25
     'trending': r'^GET hashtags/trending$',  # 13
     'verification': r'^GET verification/status$',  # 6
+    'stats': r'^POST posts/stats$',  # 180
+    'post-like': r'^(POST|DELETE) posts/\{id\}/like$',  # 85
+    'comment-like': r'^(POST|DELETE) comments/\{id\}/like$',  # 22
+    'upload': r'^POST files/upload$',  # 15
+    'file-delete': r'^DELETE files/\{id\}$',  # 15 (seen only with an invalid id)
+    'create-comment': r'^POST posts/\{id\}/comments$',  # 14
+    'follow': r'^(POST|DELETE) users/[^/]+/follow$',  # 7
+    'create-post': r'^POST posts$',  # 5
 }
+
+# anti-spam limits without X-RateLimit headers: 429 comes while the rule above still has remaining.
+# Counted by an exact log (oldest request + window): retryAfter of the probe matched it to a second
+HIDDEN = {
+    'comment-spam': (r'^POST (posts/\{id\}/comments|comments/\{id\}/replies)$', 5)  # comments and replies together
+}
+_HIDDEN = [(name, compile(pattern), limit) for name, (pattern, limit) in HIDDEN.items()]
 _GROUPS = [(name, compile(pattern)) for name, pattern in GROUPS.items()]
 
 
@@ -169,6 +188,43 @@ class RateLimiter:
             self.blocked_until = max(self.blocked_until, monotonic() + retry_after)
 
 
+class LogRateLimiter:
+    """Fixed limit counted by an exact log: allowed if fewer than limit requests in the last window (anti-spam limits)"""
+
+    def __init__(self, config: 'LimiterConfig', limit: int):
+        self.config = config
+        self.limit = limit
+        self.sent: list[float] = []
+        self.blocked_until = 0.0
+        self._lock = Lock()
+
+    def _delay(self) -> float:
+        now = monotonic()
+        self.sent = [t for t in self.sent if t > now - self.config.window - self.config.clock_margin]
+        # +margin: the server logs the request a bit later than we send it
+        delay = self.sent[0] + self.config.window + self.config.clock_margin - now if len(self.sent) >= self.limit else 0
+        return max(delay, self.blocked_until - now, 0)
+
+    def delay(self) -> float:
+        with self._lock:
+            return self._delay()
+
+    def acquire(self, block: bool = True) -> None:
+        while True:
+            with self._lock:
+                delay = self._delay()
+                if delay <= 0:
+                    self.sent.append(monotonic())
+                    return
+            if not block:
+                raise LocalRateLimitError(delay)
+            sleep(min(delay, 1))
+
+    def on_limit(self, retry_after: float) -> None:
+        with self._lock:
+            self.blocked_until = max(self.blocked_until, monotonic() + retry_after)
+
+
 class SmoothRateLimiter(RateLimiter):
     """Uses a part of the limit and spreads requests evenly over the window
 
@@ -220,6 +276,7 @@ class Limiters:
         self.config = config or LimiterConfig()
         self._limits: dict[str, int] = {}  # template -> limit, learned from responses (for paths not in GROUPS)
         self._limiters: dict[str, RateLimiter] = {}  # 'group auth|anon' or 'limit:N auth|anon' -> limiter
+        self._hidden: dict[str, LogRateLimiter] = {}  # anti-spam limits from HIDDEN
         self._blocked: dict[str, float] = {}  # template -> monotonic time: 429 of an unknown limit blocks only its requests
         self._lock = Lock()
 
@@ -258,6 +315,15 @@ class Limiters:
         group = self._group_key(template, self._limit_of(template))
         return None if group is None else f'{group} {"auth" if auth else "anon"}'
 
+    def _hidden_for(self, template: str) -> LogRateLimiter | None:
+        name, limit = next(((name, limit) for name, pattern, limit in _HIDDEN if pattern.match(template)), (None, 0))
+        if name is None or self.config.limiter is None:
+            return None
+        with self._lock:
+            if name not in self._hidden:
+                self._hidden[name] = LogRateLimiter(self.config, limit)
+            return self._hidden[name]
+
     def acquire(self, key: str | None, template: str | None = None) -> int | None:
         """Wait for the limiters of the request (or raise LocalRateLimitError if config.block is False)
 
@@ -269,6 +335,8 @@ class Limiters:
                 if not self.config.block:
                     raise LocalRateLimitError(blocked)
                 sleep(blocked)
+            if hidden := self._hidden_for(template):
+                hidden.acquire(self.config.block)
         limiter = self._limiters.get(key) if key else None
         return None if limiter is None else limiter.acquire(self.config.block)
 
@@ -310,8 +378,10 @@ class Limiters:
             wait = retry_after(response)
             if limiter is not None and not remaining:  # the rule from headers is exhausted
                 limiter.on_limit(wait)
+            elif hidden := self._hidden_for(template):  # rule still has remaining - it is an anti-spam limit
+                hidden.on_limit(wait)
             else:
-                l.warning('429 on %s while its rate limit is not exhausted - another limit, only these requests wait', template)
+                l.warning('429 on %s while its rate limit is not exhausted - unknown limit, HIDDEN in itd/limiter.py', template)
                 self._blocked[template] = monotonic() + wait
 
     def delay(self, method: str, path: str, auth: bool, template: str | None = None) -> float:
@@ -319,7 +389,8 @@ class Limiters:
         template = self.template(method, path, template)
         key = self.key(template, auth)
         limiter = self._limiters.get(key) if key else None
-        return max(limiter.delay() if limiter else 0, self._blocked.get(template, 0) - monotonic(), 0)
+        hidden = self._hidden_for(template)
+        return max(limiter.delay() if limiter else 0, hidden.delay() if hidden else 0, self._blocked.get(template, 0) - monotonic(), 0)
 
 
 def _int(value: str | None) -> int | None:
