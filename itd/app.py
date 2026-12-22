@@ -75,13 +75,20 @@ class App:
             file.write_text('{}')
         return file
 
+    def client(self, name: str) -> Client:
+        try:
+            return self.new_client(name)
+        except ValueError:
+            return self._get_client(name)
+
     def new_client(self, name: str) -> Client:
+        if (USER_DATA_PATH / 'v3' / 'clients' / f'{name}.json').exists():
+            raise ValueError('Client already exists')
+
         with self._lock:
             self.data = AppData.load(self.file)
-
-            if name not in self.data.clients:
-                self.data.clients.append(name)
-                self.data.save(self.file)
+            self.data.clients.append(name)
+            self.data.save(self.file)
 
         return self._get_client(name)
 
