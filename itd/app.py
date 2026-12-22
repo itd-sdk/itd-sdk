@@ -1,10 +1,9 @@
 from dataclasses import dataclass, field
 from json import dumps
 from pathlib import Path
-from threading import Lock
 from typing import Self
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from platformdirs import user_data_path
 from pydantist import DantistModel
 
@@ -39,17 +38,13 @@ class AppConfig:
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
 
 
-_app_lock = Lock()
-
-
 class App:
-    _instance: 'App | None' = None
-
     def __init__(self, name: str, config: AppConfig | None = None):
-        with _app_lock:
-            if App._instance is not None:
-                raise RuntimeError(f'app {App._instance.name} is already created in this process, get it via App.current()')
-            App._instance = self
+        self._run_lock = FileLock(self.file.with_suffix('.run.lock'), timeout=0)
+        try:
+            self._run_lock.acquire()
+        except Timeout:
+            raise RuntimeError(f'app {name} is already running') from None
 
         self.name = name
         self.config = config or AppConfig()
@@ -57,15 +52,31 @@ class App:
         self.data = AppData.load(self.file)
         self._lock = FileLock(self.file.with_suffix('.lock'), timeout=60)
         self._clients: dict[str, Client] = {}
-
-    @classmethod
-    def current(cls) -> 'App | None':
-        return cls._instance
+        self._claimed_clients: dict[str, FileLock] = {}
 
     def _get_client(self, name: str) -> Client:
         if name not in self._clients:
             self._clients[name] = Client(name, app=self)
+        self._claim_client(name)
         return self._clients[name]
+
+    def _claim_client(self, name: str) -> None:
+        folder = USER_DATA_PATH / 'v3' / 'claimed-clients' / name
+        folder.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(folder / f'{self.name}.lock', timeout=0, thread_local=False)
+        lock.acquire()
+        self._claimed_clients[name] = lock
+
+        apps = []
+        for file in folder.glob('*.lock'):
+            if file.name != f'{self.name}.lock':
+                try:
+                    with FileLock(file, timeout=0):
+                        pass
+                except Timeout:
+                    apps.append(file.name.removesuffix('.lock'))
+        if apps:
+            l.warning('client %s also used by other apps: %s', name, ', '.join(apps))
 
     @property
     def file(self) -> Path:
