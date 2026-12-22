@@ -214,3 +214,60 @@ def test_client_without_app_uses_app_limiters(server, connect):
 
     assert client.limiters is app.limiters
     assert list(app.limiters._limiters) == ['trending anon']
+
+
+def test_write_groups_from_table():
+    from itd.limiter import Limiters
+
+    assert Limiters.group('POST posts/{id}/like') == Limiters.group('DELETE posts/{id}/like') == 'post-like'
+    assert Limiters.group('POST users/someone/follow') == Limiters.group('DELETE users/{id}/follow') == 'follow'
+    assert Limiters.group('PATCH comments/{id}') == Limiters.group('GET profile') == 'default'
+    assert Limiters.group('POST users/follow-status') == 'default'
+
+
+def test_hidden_comment_limit(server, connect):
+    """Anti-spam of comments (5 per window with replies) has no headers: limiter knows it and waits instead of 429"""
+    client = connect(app_with('spam').new_client('main'))
+    post, comment = uuid4(), uuid4()
+
+    statuses = []
+    for i in range(8):
+        path = f'posts/{post}/comments' if i % 2 else f'comments/{comment}/replies'
+        statuses.append(client.send_request(Request('post', path)).status_code)
+
+    assert statuses == [200] * 8
+    assert server.count(429) == 0
+
+
+def test_hidden_limit_429_does_not_block_group(server, connect):
+    """429 of the anti-spam comes with remaining of the default rule - other requests of the rule must not wait for it"""
+    client = connect(app_with('spam-group', limiter=RateLimiter).new_client('main'))
+    client.limiters.config.retries = 0
+    post = uuid4()
+
+    for _ in range(5):  # fill the anti-spam behind the limiter's back
+        server._spam_wait(f'POST /api/posts/{post}/comments', False)
+    assert client._send(Request('post', f'comments/{uuid4()}/replies')).status_code == 429
+
+    start = monotonic()
+    assert get(client, 'profile') == [200]  # default rule, same as replies
+    assert monotonic() - start < 0.5
+    assert client.limiters.delay('post', f'posts/{post}/comments', False) > 0  # but comments wait
+
+
+def test_unknown_limit_blocks_only_its_requests(server, connect):
+    client = connect(app_with('unknown', retries=0).new_client('main'))
+
+    assert client._send(Request('post', 'other/spam')).status_code == 200
+    assert client._send(Request('post', 'other/spam')).status_code == 429
+
+    assert client.limiters.delay('post', 'other/spam', False) > 0
+    assert client.limiters.delay('get', 'other/first', False) == 0
+
+
+def test_retry_after_inside_error(server, connect):
+    from itd.exceptions import retry_after
+    from itd.request import Response
+
+    response = Response(Request('post', 'x'), 429, json={'error': {'code': 'RATE_LIMIT_EXCEEDED', 'retryAfter': 50}})
+    assert retry_after(response) == 50
