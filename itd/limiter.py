@@ -12,9 +12,6 @@ How the server limits requests (checked with ratelimit_probe):
 - every response has X-RateLimit-Limit / X-RateLimit-Remaining, 429 also has Retry-After and retryAfter in the body
 - 429 responses are not counted, so retrying is safe
 - requests rejected before the endpoint (eg 401 without token) get a common rule with a huge limit (~70000) - ignored
-- actions (likes, comments, follows, reposts, posts) also have per account limits per minute and per hour without
-  headers (docs/limits.md of 2.x, comments checked by the probe): 429 with retryAfter inside error while the rule
-  above still has remaining. They are in ACTIONS
 """
 
 from collections.abc import Callable
@@ -62,17 +59,12 @@ GROUPS = {
     'create-post': r'^POST posts$',  # 5
 }
 
-# action limits per account, without X-RateLimit headers: 'METHOD template' regex, per minute, per hour (docs/limits.md of 2.x).
-# Counted by an exact log (oldest request + window): retryAfter of comments in the probe matched it to a second.
-# Only doing the action is counted (unlike/unfollow are not in the table)
-ACTIONS = {
-    'like': (r'^POST (posts|comments)/\{id\}/like$', 30, 200),  # likes of posts and comments together (not checked)
-    'comment': (r'^POST (posts/\{id\}/comments|comments/\{id\}/replies)$', 5, 75),  # comments and replies together
-    'follow': (r'^POST users/[^/]+/follow$', 5, 20),
-    'repost': (r'^POST posts/\{id\}/repost$', 5, 25),
-    'post': (r'^POST posts$', 5, 25),
+# anti-spam limits without X-RateLimit headers: 429 comes while the rule above still has remaining.
+# Counted by an exact log (oldest request + window): retryAfter of the probe matched it to a second
+HIDDEN = {
+    'comment-spam': (r'^POST (posts/\{id\}/comments|comments/\{id\}/replies)$', 5)  # comments and replies together
 }
-_ACTIONS = [(name, compile(pattern), minute, hour) for name, (pattern, minute, hour) in ACTIONS.items()]
+_HIDDEN = [(name, compile(pattern), limit) for name, (pattern, limit) in HIDDEN.items()]
 _GROUPS = [(name, compile(pattern)) for name, pattern in GROUPS.items()]
 
 
@@ -169,7 +161,9 @@ class RateLimiter:
                     if monotonic() - start > 0.05:
                         l.info('waited %.1fs (limit %s)', monotonic() - start, self.limit)
                     return self._take()
-            _wait(self.config, delay, block)  # short naps: a response from another thread may update the state meanwhile
+            if not block:
+                raise LocalRateLimitError(delay)
+            sleep(min(delay, 1))  # short naps: a response from another thread may update the state meanwhile
 
     def sync(self, limit: int, remaining: int, number: int | None = None) -> None:
         """Correct the estimate by response headers: whatever the server counted above ours was sent by other devices
@@ -194,30 +188,22 @@ class RateLimiter:
             self.blocked_until = max(self.blocked_until, monotonic() + retry_after)
 
 
-class ActionLimiter:
-    """Fixed limits counted by an exact log: allowed if fewer than limit requests in the last window, for every window
+class LogRateLimiter:
+    """Fixed limit counted by an exact log: allowed if fewer than limit requests in the last window (anti-spam limits)"""
 
-    Args:
-        limits: (window, limit) pairs, eg [(60, 5), (3600, 75)]
-    """
-
-    def __init__(self, config: 'LimiterConfig', limits: list[tuple[float, int]]):
+    def __init__(self, config: 'LimiterConfig', limit: int):
         self.config = config
-        self.limits = limits
+        self.limit = limit
         self.sent: list[float] = []
         self.blocked_until = 0.0
         self._lock = Lock()
 
     def _delay(self) -> float:
         now = monotonic()
-        margin = self.config.clock_margin  # the server logs the request a bit later than we send it
-        self.sent = [t for t in self.sent if t > now - max(window for window, _ in self.limits) - margin]
-        delay = self.blocked_until - now
-        for window, limit in self.limits:
-            last = [t for t in self.sent if t > now - window - margin]
-            if len(last) >= limit:
-                delay = max(delay, last[-limit] + window + margin - now)
-        return max(delay, 0)
+        self.sent = [t for t in self.sent if t > now - self.config.window - self.config.clock_margin]
+        # +margin: the server logs the request a bit later than we send it
+        delay = self.sent[0] + self.config.window + self.config.clock_margin - now if len(self.sent) >= self.limit else 0
+        return max(delay, self.blocked_until - now, 0)
 
     def delay(self) -> float:
         with self._lock:
@@ -230,18 +216,13 @@ class ActionLimiter:
                 if delay <= 0:
                     self.sent.append(monotonic())
                     return
-            _wait(self.config, delay, block)
+            if not block:
+                raise LocalRateLimitError(delay)
+            sleep(min(delay, 1))
 
     def on_limit(self, retry_after: float) -> None:
         with self._lock:
             self.blocked_until = max(self.blocked_until, monotonic() + retry_after)
-
-
-def _wait(config: 'LimiterConfig', delay: float, block: bool) -> None:
-    """Nap before checking the limiter again, or raise if the caller does not wait (or the wait is too long)"""
-    if not block or delay > config.max_retry_after:
-        raise LocalRateLimitError(delay)
-    sleep(min(delay, 1))
 
 
 class SmoothRateLimiter(RateLimiter):
@@ -282,7 +263,7 @@ class LimiterConfig:
     limiter: Callable[..., RateLimiter] | None = None  # None - do not limit (429 is still retried), RateLimiter or smooth(share)
     block: bool = True  # False - raise LocalRateLimitError instead of sleeping (eg for apps with UI)
     retries: int = 3  # how many times to repeat a request after 429 (0 for apps with UI)
-    max_retry_after: float = 120  # longer waits are not done - RateLimitError (LocalRateLimitError for own limits) is raised
+    max_retry_after: float = 120  # longer waits are not retried - RateLimitError is raised
     ignore_limit_above: int = 10_000  # common server rule (~70000) is not a limit of the endpoint
     window: float = 60
     clock_margin: float = 2  # server clock may be ahead (probe showed ~1.5s)
@@ -295,7 +276,7 @@ class Limiters:
         self.config = config or LimiterConfig()
         self._limits: dict[str, int] = {}  # template -> limit, learned from responses (for paths not in GROUPS)
         self._limiters: dict[str, RateLimiter] = {}  # 'group auth|anon' or 'limit:N auth|anon' -> limiter
-        self._actions: dict[str, ActionLimiter] = {}  # 'action account' -> limiter, limits from ACTIONS
+        self._hidden: dict[str, LogRateLimiter] = {}  # anti-spam limits from HIDDEN
         self._blocked: dict[str, float] = {}  # template -> monotonic time: 429 of an unknown limit blocks only its requests
         self._lock = Lock()
 
@@ -334,34 +315,32 @@ class Limiters:
         group = self._group_key(template, self._limit_of(template))
         return None if group is None else f'{group} {"auth" if auth else "anon"}'
 
-    def _action_for(self, template: str, account: str | None) -> ActionLimiter | None:
-        """Limiter of the action, account - client name (action limits are per account, not per IP)"""
-        action = next(((name, minute, hour) for name, pattern, minute, hour in _ACTIONS if pattern.match(template)), None)
-        if action is None or self.config.limiter is None:
+    def _hidden_for(self, template: str) -> LogRateLimiter | None:
+        name, limit = next(((name, limit) for name, pattern, limit in _HIDDEN if pattern.match(template)), (None, 0))
+        if name is None or self.config.limiter is None:
             return None
-        name, minute, hour = action
-        key = f'{name} {account or "anon"}'
         with self._lock:
-            if key not in self._actions:
-                window = self.config.window
-                self._actions[key] = ActionLimiter(self.config, [(window, minute), (window * 60, hour)])
-            return self._actions[key]
+            if name not in self._hidden:
+                self._hidden[name] = LogRateLimiter(self.config, limit)
+            return self._hidden[name]
 
-    def acquire(self, key: str | None, template: str | None = None, account: str | None = None) -> int | None:
+    def acquire(self, key: str | None, template: str | None = None) -> int | None:
         """Wait for the limiters of the request (or raise LocalRateLimitError if config.block is False)
 
         Returns:
             int | None: Number of the request for update(), None if there is no limiter of the key yet
         """
         if template is not None:
-            while (blocked := self._blocked.get(template, 0) - monotonic()) > 0:
-                _wait(self.config, blocked, self.config.block)
-            if action := self._action_for(template, account):
-                action.acquire(self.config.block)
+            if (blocked := self._blocked.get(template, 0) - monotonic()) > 0:
+                if not self.config.block:
+                    raise LocalRateLimitError(blocked)
+                sleep(blocked)
+            if hidden := self._hidden_for(template):
+                hidden.acquire(self.config.block)
         limiter = self._limiters.get(key) if key else None
         return None if limiter is None else limiter.acquire(self.config.block)
 
-    def update(self, template: str, auth: bool, response: 'Response', key: str | None = None, number: int | None = None, account: str | None = None) -> None:
+    def update(self, template: str, auth: bool, response: 'Response', key: str | None = None, number: int | None = None) -> None:
         """Apply rate limit headers of the response
 
         Args:
@@ -399,19 +378,19 @@ class Limiters:
             wait = retry_after(response)
             if limiter is not None and not remaining:  # the rule from headers is exhausted
                 limiter.on_limit(wait)
-            elif action := self._action_for(template, account):  # rule still has remaining - it is an action limit
-                action.on_limit(wait)
+            elif hidden := self._hidden_for(template):  # rule still has remaining - it is an anti-spam limit
+                hidden.on_limit(wait)
             else:
-                l.warning('429 on %s while its rate limit is not exhausted - unknown limit, ACTIONS in itd/limiter.py', template)
+                l.warning('429 on %s while its rate limit is not exhausted - unknown limit, HIDDEN in itd/limiter.py', template)
                 self._blocked[template] = monotonic() + wait
 
-    def delay(self, method: str, path: str, auth: bool, template: str | None = None, account: str | None = None) -> float:
+    def delay(self, method: str, path: str, auth: bool, template: str | None = None) -> float:
         """How long a request would wait now (nothing is taken). 0 if its limit is not known yet"""
         template = self.template(method, path, template)
         key = self.key(template, auth)
         limiter = self._limiters.get(key) if key else None
-        action = self._action_for(template, account)
-        return max(limiter.delay() if limiter else 0, action.delay() if action else 0, self._blocked.get(template, 0) - monotonic(), 0)
+        hidden = self._hidden_for(template)
+        return max(limiter.delay() if limiter else 0, hidden.delay() if hidden else 0, self._blocked.get(template, 0) - monotonic(), 0)
 
 
 def _int(value: str | None) -> int | None:

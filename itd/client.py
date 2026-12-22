@@ -37,12 +37,11 @@ class Client:
         limiters = self.limiters
         template = limiters.template(request.method, request.path, request.template)
         auth = 'Authorization' in self.api_session.headers
-        account = self.name if auth else None  # action limits are per account
         for attempt in range(limiters.config.retries + 1):
             key = limiters.key(template, auth)
-            number = limiters.acquire(key, template, account)
+            number = limiters.acquire(key, template)
             res = request.send(self.api_session)
-            limiters.update(template, auth, res, key, number, account)
+            limiters.update(template, auth, res, key, number)
 
             wait = retry_after(res)
             if res.status_code != 429 or attempt == limiters.config.retries or wait > limiters.config.max_retry_after:
