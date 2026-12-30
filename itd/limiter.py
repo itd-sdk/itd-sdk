@@ -155,7 +155,7 @@ class RateLimiter:
                 delay = self._delay()
                 if delay <= 0:
                     if monotonic() - start > 0.05:
-                        l.info('waited %.1fs (limit %s)', monotonic() - start, self.limit)
+                        l.debug('waited %.1fs (limit %s)', monotonic() - start, self.limit)
                     return self._take()
             if not block:
                 raise LocalRateLimitError(delay)
@@ -301,14 +301,14 @@ class Limiters:
 
         limiter = None
         if limit is not None and remaining is not None:
-            new_key = f'{self._group_key(template, limit)} {"auth" if auth else "anon"}'
+            new_key = f'{self._group_key(template, limit)} ({"auth" if auth else "anon"})'
             with self._lock:
                 self._limits[template] = limit
                 limiter = self._limiters.get(new_key)
                 created = limiter is None
                 if limiter is None:
                     limiter = self._limiters[new_key] = self.config.limiter(self.config, limit, remaining)
-                    l.debug('new limiter %s', new_key)
+                    l.debug('new limiter: %s', new_key)
             if not created:  # new limiter already took remaining in __init__
                 if limit != limiter.limit and not new_key.startswith('limit:'):
                     l.warning(
@@ -325,7 +325,7 @@ class Limiters:
             if limiter is not None and not remaining:  # the rule from headers is exhausted
                 limiter.on_limit(wait)
             else:  # rule still has remaining - action limit of the account (or of a rule without headers)
-                l.info('429 on %s while its rate limit is not exhausted - action limit, wait %ss', template, wait)
+                l.warning('429 on %s while its rate limit is not exhausted - action limit, wait %ss', template, wait)
                 self._blocked[template] = monotonic() + wait
 
     def delay(self, method: str, path: str, auth: bool, template: str | None = None) -> float:
