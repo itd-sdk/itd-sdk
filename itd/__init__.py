@@ -17,7 +17,13 @@ iiii    iii     ttt    dd           dd
                              ИТД: @fdg
 """
 
+from uuid import UUID
+
+from pydantist.format import register
+
 from itd.app import App
 from itd.client import Client
+
+register(str, UUID, lambda x: UUID(x))
 
 __all__ = ['Client', 'App']

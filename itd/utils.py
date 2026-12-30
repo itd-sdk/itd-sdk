@@ -1,4 +1,5 @@
 from typing import Callable, TypeVar
+from uuid import UUID
 
 
 def mask_text(data: str) -> str:
@@ -18,3 +19,6 @@ def nullable(fn: Callable[[T], T], value: T | None) -> T | None:
     if value is None:
         return None
     return fn(value)
+
+
+ID = str | UUID
