@@ -5,6 +5,7 @@ from itd.auth import AuthHandler
 from itd.exceptions import AccessError, AccessInvalidError, ITDException, RefreshInvalidError, retry_after
 from itd.limiter import Limiters
 from itd.logger import get_logger
+from itd.models.user import UserAPI
 from itd.request import Request, Response, check_access_token, check_refresh_token, init_api_session
 from itd.utils import mask_text, nullable
 
@@ -20,6 +21,8 @@ class Client:
         self.name = name
         self.auth_handler = AuthHandler(self)
         self.api_session = init_api_session()
+
+        self.user = UserAPI(self)
 
     def _sync_tokens(self):
         self.api_session.cookies.set('refresh_token', self.auth_handler.data.refresh)
@@ -65,7 +68,7 @@ class Client:
         res = req()
 
         try:
-            res.check_for_errors(exceptions)
+            res.check_for_errors(exceptions)  # todo: raise exc for unknown errors
 
         except AccessError:
             if autoupdate and self.auth_handler.can_autoupdate_access:
