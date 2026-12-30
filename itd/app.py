@@ -40,13 +40,14 @@ class AppConfig:
 
 class App:
     def __init__(self, name: str, config: AppConfig | None = None):
+        self.name = name
+
         self._run_lock = FileLock(self.file.with_suffix('.run.lock'), timeout=0)
         try:
             self._run_lock.acquire()
         except Timeout:
             raise RuntimeError(f'app {name} is already running') from None
 
-        self.name = name
         self.config = config or AppConfig()
         self.limiters = Limiters(self.config.limiter)  # limits are per IP - shared by all clients
         self.data = AppData.load(self.file)
