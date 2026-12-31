@@ -32,7 +32,7 @@ class Response:
     request: Request
     status_code: int
     text: str | None = None
-    json: dict | None = None
+    json: dict[str, Any] | None = None
     cookies: dict[str, str | None] | None = None
     headers: Mapping[str, str] = field(default_factory=dict)  # case-insensitive (requests CaseInsensitiveDict)
 

@@ -34,7 +34,7 @@ class User(BaseModel):
         data = self.client.user.follow(self.id)
         assert data.json
         self.followers_count = data.json.get('followersCount')
-        self.is_me_following = data.json.get('following', False)  #  todo: why no type hint
+        self.is_me_following = data.json.get('following', self.is_me_following)  #  todo: why no type hint
 
 
 class UserRef(BaseRef):
@@ -45,14 +45,14 @@ class UserRef(BaseRef):
         self.client.user.follow(self.id)
 
 
-class UserAPI(BaseAPI):
-    def ref(self, id: ID) -> UserRef:
+class UserAPI(BaseAPI[User, UserRef]):
+    def ref(self, id: ID):
         return UserRef(self.client, id)
 
-    def get(self, id: ID) -> User:
+    def get(self, id: ID):
         data = self.fetch(id)
         assert data.json
-        return User._f(self.client, data.json)
+        return User.from_api(self.client, data.json)
 
     def fetch(self, id: ID) -> Response:
         return self.client.send_request(Request('get', f'users/{id}'))

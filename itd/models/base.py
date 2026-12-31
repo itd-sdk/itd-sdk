@@ -1,7 +1,5 @@
-from __future__ import annotations
-
-from abc import abstractmethod
-from typing import TYPE_CHECKING, Self
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Generic, Self, TypeVar
 
 from pydantist import Config, DantistModel
 from pydantist.alias_factories import to_camel
@@ -13,11 +11,14 @@ if TYPE_CHECKING:
 
 
 class BaseModel(DantistModel, config=Config(alias_factory=to_camel)):
-    client: object
+    if TYPE_CHECKING:
+        client: Client
 
     @classmethod
-    def _f(cls, client: 'Client', data: dict) -> Self:
-        return cls.from_dict(data | {'client': client})
+    def from_api(cls, client: 'Client', data: dict) -> Self:
+        instance = cls.from_dict(data)
+        instance.client = client
+        return instance
 
 
 class BaseRef:
@@ -29,7 +30,11 @@ class BaseRef:
     def get(self) -> BaseModel: ...
 
 
-class BaseAPI:
+M = TypeVar('M', bound=BaseModel)
+R = TypeVar('R', bound=BaseRef)
+
+
+class BaseAPI(ABC, Generic[M, R]):
     def __init__(self, client: 'Client'):
         self.client = client
 
