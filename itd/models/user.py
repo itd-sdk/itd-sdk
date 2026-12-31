@@ -22,8 +22,8 @@ class User(BaseModel):
     posts_count: int
     has_subscription: A[bool, Field('hasNuksta')]
     pinned_post_id: UUID | None = None
-    is_following_me: A[bool, Field('isFollowedBy')]
-    is_me_following: A[bool, Field('isFollowing')]
+    follows_me: A[bool, Field('isFollowedBy')]
+    followed_by_me: A[bool, Field('isFollowing')]
     # wall_Access, likes_vis
     created_at: datetime
     can_message: bool
