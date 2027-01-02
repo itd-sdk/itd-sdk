@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from json import dumps
 from pathlib import Path
+from threading import Lock
 from typing import Self
 
 from filelock import FileLock, Timeout
@@ -38,9 +39,15 @@ class AppConfig:
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
 
 
+app_lock = Lock()
+
+
 class App:
     def __init__(self, name: str, config: AppConfig | None = None):
         self.name = name
+
+        if not app_lock.acquire(blocking=False):
+            raise RuntimeError('only one app instance allowed')
 
         self._run_lock = FileLock(self.file.with_suffix('.run.lock'), timeout=0)
         try:
